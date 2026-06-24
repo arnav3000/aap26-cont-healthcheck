@@ -1,27 +1,30 @@
-# AAP 2.6 Containerized Health Check
+# AAP 2.6 Containerized Pre-Install Validator & Health Check
 
-`aap26-healthcheck.sh` runs a role-aware health check against a single
-**containerized Ansible Automation Platform 2.6** node. You tell it what the
-node is (`--nodetype`), and it runs a common set of system/Podman checks plus
-the checks specific to that role, then prints a PASS / WARN / FAIL summary and
-exits non-zero if anything failed.
+`aap26-healthcheck.sh` is a dual-mode tool for **Red Hat Ansible Automation Platform
+2.6 Containerized** nodes:
 
-It is read-only: it inspects containers, listeners, secrets, logs, and SELinux
-state. It never restarts services, edits config, or writes files.
+1. **Pre-Installation Validation** (default) — checks whether the target RHEL
+   system meets all documented prerequisites for a successful AAP 2.6
+   containerized installation. Produces an executive readiness report with a
+   0–100 score, category breakdown, blocker list, and remediation steps.
+
+2. **Post-Installation Health Check** — inspects a running AAP 2.6 node
+   (containers, secrets, APIs, logs, listeners) and reports PASS/WARN/FAIL with
+   a summary.
+
+Both modes are read-only: the script never restarts services, edits config, or
+writes files.
 
 ## Requirements
 
-- **Run as the install user**, not root. Containerized AAP 2.6 runs as rootless
-  Podman under a dedicated user with systemd *user* units. Run this in a real
-  login session so `XDG_RUNTIME_DIR` is set (e.g. `su - <user>`,
-  `machinectl shell`, or an SSH login as that user) — `sudo su` does not set it
-  up correctly and `systemctl --user` / rootless Podman will misbehave.
 - **bash 4.4+** (RHEL 9/10 ship 5.x).
-- **Podman 4.5+** — the secret validation uses `podman secret exists`.
-- **iproute2** (`ss`) for the port-listener checks.
-- **curl** for the API probes.
-- Optional: `rpm` (container-selinux check), `ausearch`/`journalctl` access
-  (SELinux denial scan), `sestatus` (policy detail).
+- **Run as the install user** (or run with `--install-user` to target a specific
+  user). Containerized AAP 2.6 runs as rootless Podman under a dedicated user.
+- **Pre-install mode**: minimal — works with just `bash`, `awk`, `df`, `grep`.
+  Additional tools unlock more checks: `podman`, `curl`, `firewall-cmd`, `fio`,
+  `chronyc`, `subscription-manager`, `dnf`, `rpm`, `loginctl`, `ssh`.
+- **Post-install mode**: `podman`, `iproute2` (`ss`), `curl`. Optional: `rpm`,
+  `ausearch`/`journalctl`, `sestatus`, `python3`.
 
 The script degrades gracefully when an optional tool or permission is missing —
 it reports INFO/WARN rather than crashing.
@@ -32,26 +35,70 @@ it reports INFO/WARN rather than crashing.
 chmod +x aap26-healthcheck.sh
 ```
 
+## Quick Start
+
+```bash
+# Pre-install check (default mode) — single-node / all-in-one
+./aap26-healthcheck.sh --nodetype all
+
+# Pre-install check — dedicated controller node, enterprise topology
+./aap26-healthcheck.sh --nodetype controller --topology enterprise
+
+# Pre-install check — hub node with collection seeding (needs 32GB RAM)
+./aap26-healthcheck.sh --nodetype hub --hub-seed
+
+# Pre-install check — bundled/offline install
+./aap26-healthcheck.sh --nodetype all --bundled
+
+# Pre-install check — multi-node cluster, test peer connectivity
+./aap26-healthcheck.sh --nodetype controller \
+  --cluster-nodes hub01.example.com,eda01.example.com \
+  --install-user aap
+
+# Post-install health check
+./aap26-healthcheck.sh --mode postinstall --nodetype all --verbose
+```
+
 ## Usage
 
 ```
-./aap26-healthcheck.sh --nodetype <controller|gateway|hub|eda|execution|all> --api-host https://your-cluster.example.com --token-file ./mytoken
+./aap26-healthcheck.sh --nodetype <type> [options]
+./aap26-healthcheck.sh --mode postinstall --nodetype <type> [options]
 ```
 
-### Options
+### Common Options
 
 | Option | Description |
 |---|---|
+| `--mode MODE` | `preinstall` (default) or `postinstall` |
 | `--nodetype TYPE` | **Required.** Role of this node (see below). |
+| `--verbose`, `-v` | Show extra detail. |
+| `--no-color` | Disable colored output (useful for cron/CI logs). |
+| `--help`, `-h` | Show usage. |
+
+### Pre-Install Options
+
+| Option | Description |
+|---|---|
+| `--topology TYPE` | `growth` (default) or `enterprise`. |
+| `--hub-seed` | Indicates `hub_seed_collections=true` (raises RAM minimum to 32 GB). |
+| `--bundled` | Offline/bundled install (raises `/var/tmp` minimum to 3 GB, requires 10 GB in `/tmp`). |
+| `--cluster-nodes HOSTS` | Comma-separated peer hostnames to test DNS resolution, SSH, and port connectivity. |
+| `--install-dir PATH` | Installation directory to check (default: `$HOME`). |
+| `--install-user USER` | Dedicated non-root install user (default: current user). |
+
+### Post-Install Options
+
+| Option | Description |
+|---|---|
 | `--api-host HOST` | Base host for API probes. Default `https://localhost`. |
 | `--token TOKEN` | Bearer token for authenticated API calls. Visible in `ps`/history — prefer the options below. |
 | `--token-file FILE` | Read the bearer token from the first line of `FILE`. |
 | `--log-lines N` | Lines of container log to scan for errors. Default `200`. |
-| `--verbose`, `-v` | Show extra detail (full container list, log excerpts, denial samples). |
-| `--no-color` | Disable colored output (useful for cron/CI logs). |
-| `--help`, `-h` | Show usage. |
 
-### Node types
+A token may also be supplied via the `AAP_TOKEN` environment variable.
+
+### Node Types
 
 | Value | Node |
 |---|---|
@@ -62,88 +109,148 @@ chmod +x aap26-healthcheck.sh
 | `execution` | Execution node (Receptor) |
 | `all` | All-in-one / single-node deployment (runs every role check) |
 
-### Examples
+## Pre-Installation Validation
 
-```bash
-# Single-node / all-in-one box
-./aap26-healthcheck.sh --nodetype all --verbose
+The pre-install mode validates the following categories against documented AAP 2.6
+containerized prerequisites. Each check produces PASS, WARN, or FAIL.
 
-# A dedicated gateway node
-./aap26-healthcheck.sh --nodetype gateway
+### Categories and Checks
 
-# Controller node, authenticated probes via a token file
-./aap26-healthcheck.sh --nodetype controller --token-file ~/.aap/token
+#### Operating System
+- RHEL distribution (9.4+ or 10.x required; CentOS/Fedora/other = FAIL)
+- CPU architecture (x86_64, aarch64, s390x, ppc64le)
+- Kernel version (informational)
 
-# Token via environment variable, custom API host
-AAP_TOKEN="$(cat ~/.aap/token)" \
-  ./aap26-healthcheck.sh --nodetype controller --api-host https://aap26m.sudo.net
+#### Hardware Resources
+- Total RAM >= 16 GB (or 32 GB when `--hub-seed` + `--bundled` with growth topology)
+- CPU cores >= 4
+- Total disk >= 60 GB on the install directory
+- Disk IOPS >= 3000 (requires `fio`; WARN if not installed)
+
+#### Network & Connectivity
+- FQDN hostname (not short name, not IP, no underscore, not localhost)
+- Hostname DNS resolution
+- NTP synchronization (chrony or timedatectl)
+- Firewall ports open for the node type (via `firewall-cmd`)
+- Container registry reachability (online install only): `registry.redhat.io`,
+  `sso.redhat.com`, `catalog.redhat.com`
+- Internet access to `access.redhat.com` (online install only)
+
+#### Security (SELinux)
+- SELinux runtime mode (Enforcing required, Permissive warned, Disabled = FAIL)
+- Persistent `/etc/selinux/config` matches runtime
+- SELinux policy is `targeted`
+- `container-selinux` RPM installed
+- FIPS mode (informational)
+
+#### Users & Permissions
+- Install user exists and is non-root
+- Home directory present
+- Sudo access (passwordless preferred)
+- Systemd lingering enabled (`loginctl enable-linger`)
+- Subordinate UID/GID ranges (`/etc/subuid`, `/etc/subgid`)
+- SSH key present (when `--cluster-nodes` is used)
+
+#### Packages & Repositories
+- System registered with Red Hat Subscription Management
+- RHEL BaseOS and AppStream repositories enabled
+- Podman installed (version 4.0+)
+- `ansible-core` available
+- Container registry login configured (online install)
+- Core utilities (`ss`, `curl`)
+
+#### Storage
+- Available disk space on install directory >= 15 GB
+- `/var/tmp` space >= 1 GB (3 GB for bundled)
+- `/tmp` space >= 10 GB (bundled only)
+- Filesystem type (NFS detected = WARN, xfs/ext4 preferred)
+- Disk utilization on key mount points
+
+#### Cluster Readiness (optional, with `--cluster-nodes`)
+- Peer hostname DNS resolution
+- SSH connectivity as the install user
+- Port connectivity for node-type-specific ports
+
+### Firewall Ports by Node Type
+
+| Node Type | Required Ports |
+|---|---|
+| `gateway` | 22, 80, 443, 8443 |
+| `controller` | 22, 80, 443, 8443, 27199 |
+| `hub` | 22, 80, 443, 8444 |
+| `eda` | 22, 80, 443, 8445 |
+| `execution` | 22, 443, 27199 |
+| `all` | 22, 80, 443, 5432, 6379, 8443, 8444, 8445, 27199 |
+
+### Executive Summary
+
+Every pre-install run ends with an executive summary:
+
+```
+================================================================================
+  EXECUTIVE SUMMARY
+================================================================================
+
+  Readiness Score: 87/100
+
+  Category Breakdown:
+    Operating System               PASS  (3/3 passed)
+    Hardware Resources             PASS  (4/5 passed, 1 WARN)
+    Network & Connectivity         FAIL  (6/8 passed, 1 FAIL, 1 WARN)
+    Security (SELinux)             PASS  (4/4 passed)
+    Users & Permissions            PASS  (5/5 passed)
+    Packages & Repositories        PASS  (4/4 passed)
+    Storage                        WARN  (3/4 passed, 1 WARN)
+
+  BLOCKERS (must fix before installation):
+    1. [Network & Connectivity] sudo firewall-cmd --permanent --add-port=27199/tcp ...
+
+  WARNINGS (recommended to address):
+    1. [Hardware Resources] Install fio to verify >= 3000 IOPS: sudo dnf install -y fio
+
+  PASS: 29   WARN: 2   FAIL: 1   Total checks: 32
+
+  VERDICT: NOT READY — 1 blocker(s) must be resolved before installation
+================================================================================
 ```
 
-## Authentication
+The readiness score is computed as: `100 - (FAIL_COUNT × 10) - (WARN_COUNT × 2)`,
+clamped to 0–100. FAIL checks are blockers; WARN checks are recommendations.
 
-Several API endpoints (e.g. the controller metrics endpoint) only return real
-data when authenticated. Provide a gateway-issued bearer token in one of three
-ways, in precedence order:
+## Post-Installation Health Check
 
-1. `--token TOKEN`
-2. `--token-file FILE`
-3. `$AAP_TOKEN` environment variable
+The post-install mode (`--mode postinstall`) runs the original health check suite
+against a running AAP 2.6 node.
 
-The token is never printed; preflight only reports its source. Passing it on the
-command line triggers a warning because it is visible in the process list and
-shell history — prefer `--token-file` or `$AAP_TOKEN`.
-
-**How results are interpreted:** any HTTP response (including `401`/`403`) proves
-a service is listening, so a reachable-but-unauthenticated endpoint is a PASS
-when no token is supplied. When a token *is* supplied, a `401`/`403` becomes a
-WARN, since a rejected token points at an invalid, expired, or under-scoped
-credential rather than a dead service. Only a refused/timed-out connection is a
-FAIL.
-
-## What it checks
-
-### Common checks (every node type)
+### Common Checks (every node type)
 
 - **Preflight** — Podman present and reachable, rootless flag, running user,
   `XDG_RUNTIME_DIR`, and the API auth mode.
 - **System resources** — available memory, load average, and disk usage on `/`,
   `/var`, `$HOME`, and the Podman graphroot.
-- **SELinux** — runtime mode (Enforcing = PASS, Permissive = WARN,
-  Disabled = FAIL); persistent `/etc/selinux/config` vs runtime (reboot safety);
-  loaded policy is `targeted`; `container-selinux` installed; a running
-  container is actually confined as `container_t`; and a best-effort scan of
-  today's AVC denials.
+- **SELinux** — runtime mode, persistent config, loaded policy, `container-selinux`,
+  container confinement labels, and a best-effort scan of today's AVC denials.
 - **Systemd user units** — flags failed `systemctl --user` units.
-- **Containers** — running/total counts, stopped containers, unhealthy
-  containers, and restart-loop detection.
-- **Podman secrets** — node-aware required-secret validation (see below).
+- **Containers** — running/total counts, stopped containers, unhealthy containers,
+  and restart-loop detection.
+- **Podman secrets** — node-aware required-secret validation.
 - **Log error scan** — scans the last `--log-lines` of each AAP container for
-  error signatures (`error`, `critical`, `traceback`, `InvalidToken`, etc.).
-- **Network listeners** — validates the ports this node should be listening on
-  (see below).
+  error signatures.
+- **Network listeners** — validates the ports this node should be listening on.
 
-### Role-specific checks
+### Role-Specific Checks
 
 - **gateway** — gateway and Envoy/proxy containers; gateway API and login page
-  reachability; an explicit scan for Fernet `InvalidToken` (the secret-key
-  mismatch failure mode); Redis; PostgreSQL.
+  reachability; Fernet `InvalidToken` scan; Redis; PostgreSQL.
 - **controller** — web/task containers; `/api/controller/v2/ping/`; dispatcher
-  activity; the metrics endpoint; Redis; PostgreSQL; Receptor container.
-- **hub** — Pulp api/content/worker containers; the unauthenticated Pulp status
-  endpoint (parsed for DB-connected + online worker count); Redis; PostgreSQL.
-- **eda** — EDA api/worker containers; the EDA API; Redis; PostgreSQL.
-- **execution** — Receptor container; execution environment images present; and
-  a warning if control-plane containers are running where they shouldn't be.
+  activity; metrics endpoint; Redis; PostgreSQL; Receptor.
+- **hub** — Pulp api/content/worker containers; Pulp status endpoint (parsed for
+  DB connection and online worker count); Redis; PostgreSQL.
+- **eda** — EDA api/worker containers; EDA API; Redis; PostgreSQL.
+- **execution** — Receptor container; execution environment images; misplaced
+  control-plane container detection.
 
-Container discovery is pattern-based off `podman ps`, so it adapts to naming
-differences. If a component's container name doesn't match, you'll see a
-"no X container matched" warning rather than a silent miss.
-
-## Podman secret validation
-
-Each expected secret is checked with `podman secret exists NAME`; only exit code
-0 counts as present, anything else is a FAIL. Secrets are grouped by component
-and validated according to node type.
+### Podman Secret Validation
 
 | Group | Secrets |
 |---|---|
@@ -153,59 +260,33 @@ and validated according to node type.
 | eda | `eda_resource_server`, `eda_secret_key`, `eda_admin_password`, `eda_db_password` |
 | hub | `hub_secret_key`, `hub_collection_signing_passphrase`, `hub_settings`, `hub_database_fields`, `hub_resource_server`, `hub_container_signing_passphrase` |
 
-| Node type | Validated groups |
-|---|---|
-| gateway | database + gateway |
-| controller | database + controller |
-| hub | database + hub |
-| eda | database + eda |
-| execution | none (Receptor uses TLS certs, not these secrets) |
-| all | every group |
-
-**Topology note:** the `database` group lives on the node hosting the managed
-PostgreSQL. On a node that points at an external/remote database it will be
-absent and reported as FAIL — move `SECRETS_DATABASE` out of that node's branch
-in `validate_secrets` for that topology.
-
-## Network listener validation
-
-Derived from the AAP 2.6 "Network ports and protocols" table. Only the
-**destination** side (a local listener) is verifiable from the node itself;
-outbound/source flows (e.g. node → external DB) need a reachability test with a
-target host. Listeners are checked with `ss`.
+### Network Listener Validation (Post-Install)
 
 | Node type | Required (FAIL if missing) | Optional (WARN if missing) |
 |---|---|---|
-| gateway | 443, 8446 | — |
-| controller | 8443 | 8080 |
-| hub | 8444 | 8081 |
-| eda | 8445 | 8082 |
-| execution | — | — |
-| all | 443, 8443, 8444, 8445, 8446 | 8080, 8081, 8082 |
+| `gateway` | 443, 8446 | — |
+| `controller` | 8443 | 8080 |
+| `hub` | 8444 | 8081 |
+| `eda` | 8445 | 8082 |
+| `execution` | — | — |
+| `all` | 443, 8443, 8444, 8445, 8446 | 8080, 8081, 8082 |
 
-The component ports are the configurable `*_nginx_http_port` /
-`*_nginx_https_port` inventory values; adjust the numbers in `check_ports` if
-you've overridden them. HTTPS ports are treated as required; the paired HTTP
-ports are optional (they are typically redirects and may be disabled).
+### Authentication (Post-Install)
 
-Shared infrastructure ports are checked only when the relevant container is
-local, so split / external-DB topologies don't produce false failures:
+Provide a gateway-issued bearer token for authenticated API probes:
 
-- **PostgreSQL 5432** — controller, gateway, hub, eda, all
-- **Redis 6379** — gateway, eda, all
-- **Redis cluster bus 16379** — informational; only present on a clustered
-  (multi-node HA) Redis
+1. `--token TOKEN` (visible in process list — use alternatives below)
+2. `--token-file FILE`
+3. `$AAP_TOKEN` environment variable
 
-## Output and exit codes
+## Output and Exit Codes
 
 Every check prints one of:
 
-- `PASS` — healthy
-- `WARN` — worth investigating, not necessarily broken
-- `FAIL` — a real problem
-- `INFO` — context, or a check that was skipped (e.g. no permission)
-
-The run ends with a summary line counting each, plus an overall verdict.
+- `PASS` — meets the requirement
+- `WARN` — worth investigating, not a blocker
+- `FAIL` — must be resolved (pre-install: blocker; post-install: problem)
+- `INFO` — context, or a check that was skipped
 
 | Exit code | Meaning |
 |---|---|
@@ -213,35 +294,33 @@ The run ends with a summary line counting each, plus an overall verdict.
 | `1` | One or more FAIL checks. |
 | `2` | Bad invocation (unknown/missing argument, unreadable token file). |
 
-This makes it safe to drop into cron, a systemd timer, or a monitoring wrapper:
+Safe for cron, systemd timers, or CI:
 
 ```bash
-./aap26-healthcheck.sh --nodetype all --no-color >> /var/log/aap-health.log 2>&1 || \
-  echo "AAP health check FAILED on $(hostname)" | mail -s "AAP health" ops@example.com
+./aap26-healthcheck.sh --nodetype all --no-color >> /var/log/aap-readiness.log 2>&1 || \
+  echo "AAP readiness check FAILED on $(hostname)" | mail -s "AAP readiness" ops@example.com
 ```
 
-## Troubleshooting the checks themselves
+## Troubleshooting
 
-- **"`systemctl --user` may misbehave" / no failed-unit data** — you're not in a
-  proper login session. Re-enter as the install user with `su - <user>` or
-  `machinectl shell <user>@`.
-- **SELinux denial scan skipped** — the rootless install user usually can't read
-  `/var/log/audit/audit.log`. Run that node's check under an account with audit
-  or `systemd-journal` group access if you want the scan to run.
-- **Infra port shows WARN despite a healthy DB/Redis** — the container may bind
-  pod-internally rather than publishing to the host. The dedicated PostgreSQL
-  (`pg_isready`) and Redis presence checks are the authoritative health signals.
-- **"no X container matched"** — container naming differs from the patterns;
-  tighten the regex in `find_container` / `find_containers`.
+- **"`systemctl --user` may misbehave"** — you're not in a proper login session.
+  Re-enter as the install user with `su - <user>` or `machinectl shell <user>@`.
+- **SELinux denial scan skipped** — the install user usually can't read
+  `/var/log/audit/audit.log`. Run with audit/`systemd-journal` group access.
+- **IOPS not measured** — `fio` is not installed. Install it:
+  `sudo dnf install -y fio`
+- **"no X container matched"** (post-install) — container naming differs from the
+  patterns; adjust the regex in `find_container` / `find_containers`.
 
 ## Customizing
 
 The script is plain bash with small, single-purpose functions. Common tweaks:
 
-- **Different NGINX ports** → edit the port lists in `check_ports`.
+- **Different firewall ports** → edit the port arrays in `preinstall_network` or
+  `check_ports`.
 - **External database node** → remove `SECRETS_DATABASE` from that node's branch
   in `validate_secrets`.
-- **Different container names** → adjust the `find_container` patterns in the
-  relevant role function.
-- **EDA colocated on the controller** → add `SECRETS_EDA` to the `controller`
-  branch of `validate_secrets`.
+- **Adjust RAM/disk thresholds** → modify the constants at the top of
+  `preinstall_hardware` / `preinstall_storage`.
+- **Add custom checks** → write a function following the `category_start` /
+  `pass|warn|fail` / `category_end` pattern.
