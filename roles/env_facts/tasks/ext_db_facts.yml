@@ -1,0 +1,498 @@
+---
+# External Database facts — CHK-DB-01 through CHK-DB-31
+# All checks are read-only.
+# Requires vault-encrypted credentials (vault_db_user / vault_db_password).
+
+# CHK-DB-31: Resolve hub DB name from installer inventory FIRST (used by later checks)
+- name: "CHK-DB-31 | Resolve hub DB name from installer inventory"
+  ansible.builtin.shell: |
+    inv="{{ aap_installer_inventory }}"
+    if [ -r "$inv" ]; then
+      name=$(awk -F= '/^hub_pg_database/{gsub(/^[[:space:]]+|[[:space:]]+$/,"",$2); print $2}' "$inv" 2>/dev/null)
+      [ -n "$name" ] && echo "$name" && exit 0
+    fi
+    # Fallback to variable if set, then Appendix B default
+    echo "{{ hub_pg_database | default('') }}"
+  register: _db31_hub_db_name_raw
+  changed_when: false
+  failed_when: false
+
+- name: "CHK-DB-31 | Set resolved hub DB name"
+  ansible.builtin.set_fact:
+    _resolved_hub_db: "{{ _db31_hub_db_name_raw.stdout | default('') | trim }}"
+
+- name: "CHK-DB-31 | Fallback hub DB name to 'pulp' (Appendix B default)"
+  ansible.builtin.set_fact:
+    _resolved_hub_db: "pulp"
+  when: _resolved_hub_db | length == 0
+
+# Resolve other DB names from installer inventory
+- name: "Resolve all component DB names from inventory"
+  ansible.builtin.shell: |
+    inv="{{ aap_installer_inventory }}"
+    gw="gateway"; ctrl="awx"; eda="eda"
+    if [ -r "$inv" ]; then
+      v=$(awk -F= '/^gateway_pg_database/{gsub(/^[[:space:]]+|[[:space:]]+$/,"",$2); print $2}' "$inv" 2>/dev/null)
+      [ -n "$v" ] && gw="$v"
+      v=$(awk -F= '/^controller_pg_database/{gsub(/^[[:space:]]+|[[:space:]]+$/,"",$2); print $2}' "$inv" 2>/dev/null)
+      [ -n "$v" ] && ctrl="$v"
+      v=$(awk -F= '/^eda_pg_database/{gsub(/^[[:space:]]+|[[:space:]]+$/,"",$2); print $2}' "$inv" 2>/dev/null)
+      [ -n "$v" ] && eda="$v"
+    fi
+    echo "gateway=${gw}"
+    echo "controller=${ctrl}"
+    echo "eda=${eda}"
+    echo "hub={{ _resolved_hub_db }}"
+  register: _db_names_raw
+  changed_when: false
+  failed_when: false
+
+- name: "Set resolved DB names"
+  ansible.builtin.set_fact:
+    _db_names: "{{ dict(_db_names_raw.stdout_lines | default([]) | map('split', '=', 1) | list) }}"
+
+# CHK-DB-01: DB type (local container vs external)
+- name: "CHK-DB-01 | Detect DB type"
+  ansible.builtin.shell: |
+    local_pg=$(podman ps --format '{{ '{{' }}.Names{{ '}}' }}' 2>/dev/null | grep -i postgres | head -1 || echo "")
+    if [ -n "$local_pg" ] && [ -z "{{ db_host }}" ]; then
+      echo "local|${local_pg}"
+    elif [ -n "{{ db_host }}" ]; then
+      echo "external|{{ db_host }}:{{ db_port }}"
+    else
+      echo "unknown|"
+    fi
+  register: _db01_type
+  changed_when: false
+  failed_when: false
+
+# --- All remaining DB checks require db_host to be set ---
+# CHK-DB-02: PostgreSQL version (PG 15/16/17 all PASS per addendum)
+- name: "CHK-DB-02 | Get PostgreSQL version"
+  ansible.builtin.shell: |
+    PGPASSWORD="{{ db_password }}" psql -h "{{ db_host }}" -p "{{ db_port }}" -U "{{ db_user }}" \
+      -tAc "SELECT version();" 2>/dev/null | head -1 || echo "unavailable"
+  register: _db02_version
+  changed_when: false
+  failed_when: false
+  when: db_host | length > 0
+  no_log: true
+
+# CHK-DB-03: DB connectivity from this node
+- name: "CHK-DB-03 | Test DB connectivity (pg_isready)"
+  ansible.builtin.shell: |
+    if command -v pg_isready >/dev/null 2>&1; then
+      pg_isready -h "{{ db_host }}" -p "{{ db_port }}" 2>&1
+      echo "STATUS=$?"
+    else
+      timeout 5 bash -c "echo >/dev/tcp/{{ db_host }}/{{ db_port }}" 2>/dev/null && echo "tcp_reachable|STATUS=0" || echo "tcp_unreachable|STATUS=1"
+    fi
+  register: _db03_conn
+  changed_when: false
+  failed_when: false
+  when: db_host | length > 0
+
+# CHK-DB-04 through CHK-DB-07: Required databases exist
+- name: "CHK-DB-04/05/06/07 | Check required databases exist"
+  ansible.builtin.shell: |
+    for comp in gateway controller hub eda; do
+      db_name=""
+      case "$comp" in
+        gateway)    db_name="{{ _db_names.gateway | default('gateway') }}" ;;
+        controller) db_name="{{ _db_names.controller | default('awx') }}" ;;
+        hub)        db_name="{{ _resolved_hub_db }}" ;;
+        eda)        db_name="{{ _db_names.eda | default('eda') }}" ;;
+      esac
+      exists=$(PGPASSWORD="{{ db_password }}" psql -h "{{ db_host }}" -p "{{ db_port }}" -U "{{ db_user }}" \
+        -tAc "SELECT 1 FROM pg_database WHERE datname='${db_name}';" 2>/dev/null | tr -d '[:space:]')
+      [ "$exists" = "1" ] && echo "${comp}|${db_name}|exists" || echo "${comp}|${db_name}|missing"
+    done
+  register: _db0407_databases
+  changed_when: false
+  failed_when: false
+  when: db_host | length > 0
+  no_log: true
+
+# CHK-DB-08: hstore extension in hub DB (parameterized from CHK-DB-31)
+- name: "CHK-DB-08 | Check hstore extension installed in hub DB"
+  ansible.builtin.shell: |
+    result=$(PGPASSWORD="{{ db_password }}" psql -h "{{ db_host }}" -p "{{ db_port }}" -U "{{ db_user }}" \
+      -d "{{ _resolved_hub_db }}" \
+      -tAc "SELECT extversion FROM pg_extension WHERE extname='hstore';" 2>/dev/null | tr -d '[:space:]')
+    [ -n "$result" ] && echo "installed|${result}" || echo "not_installed|"
+  register: _db08_hstore
+  changed_when: false
+  failed_when: false
+  when: db_host | length > 0
+  no_log: true
+
+# CHK-DB-09: pg_trgm extension
+- name: "CHK-DB-09 | Check pg_trgm extension"
+  ansible.builtin.shell: |
+    result=$(PGPASSWORD="{{ db_password }}" psql -h "{{ db_host }}" -p "{{ db_port }}" -U "{{ db_user }}" \
+      -d "{{ _db_names.controller | default('awx') }}" \
+      -tAc "SELECT extversion FROM pg_extension WHERE extname='pg_trgm';" 2>/dev/null | tr -d '[:space:]')
+    [ -n "$result" ] && echo "installed|${result}" || echo "not_installed|"
+  register: _db09_trgm
+  changed_when: false
+  failed_when: false
+  when: db_host | length > 0
+  no_log: true
+
+# CHK-DB-10: max_connections (>= 200 recommended, installer default 1024)
+- name: "CHK-DB-10 | Get max_connections"
+  ansible.builtin.shell: |
+    PGPASSWORD="{{ db_password }}" psql -h "{{ db_host }}" -p "{{ db_port }}" -U "{{ db_user }}" \
+      -tAc "SHOW max_connections;" 2>/dev/null | tr -d '[:space:]'
+  register: _db10_maxconn
+  changed_when: false
+  failed_when: false
+  when: db_host | length > 0
+  no_log: true
+
+# CHK-DB-11: shared_buffers
+- name: "CHK-DB-11 | Get shared_buffers"
+  ansible.builtin.shell: |
+    PGPASSWORD="{{ db_password }}" psql -h "{{ db_host }}" -p "{{ db_port }}" -U "{{ db_user }}" \
+      -tAc "SHOW shared_buffers;" 2>/dev/null | tr -d '[:space:]'
+  register: _db11_shared_buffers
+  changed_when: false
+  failed_when: false
+  when: db_host | length > 0
+  no_log: true
+
+# CHK-DB-12: effective_cache_size
+- name: "CHK-DB-12 | Get effective_cache_size"
+  ansible.builtin.shell: |
+    PGPASSWORD="{{ db_password }}" psql -h "{{ db_host }}" -p "{{ db_port }}" -U "{{ db_user }}" \
+      -tAc "SHOW effective_cache_size;" 2>/dev/null | tr -d '[:space:]'
+  register: _db12_cache
+  changed_when: false
+  failed_when: false
+  when: db_host | length > 0
+  no_log: true
+
+# CHK-DB-13: work_mem
+- name: "CHK-DB-13 | Get work_mem"
+  ansible.builtin.shell: |
+    PGPASSWORD="{{ db_password }}" psql -h "{{ db_host }}" -p "{{ db_port }}" -U "{{ db_user }}" \
+      -tAc "SHOW work_mem;" 2>/dev/null | tr -d '[:space:]'
+  register: _db13_workmem
+  changed_when: false
+  failed_when: false
+  when: db_host | length > 0
+  no_log: true
+
+# CHK-DB-14: Current connections
+- name: "CHK-DB-14 | Get current connection count"
+  ansible.builtin.shell: |
+    PGPASSWORD="{{ db_password }}" psql -h "{{ db_host }}" -p "{{ db_port }}" -U "{{ db_user }}" \
+      -tAc "SELECT count(*) FROM pg_stat_activity;" 2>/dev/null | tr -d '[:space:]'
+  register: _db14_currconn
+  changed_when: false
+  failed_when: false
+  when: db_host | length > 0
+  no_log: true
+
+# CHK-DB-15: SSL mode
+- name: "CHK-DB-15 | Check SSL mode"
+  ansible.builtin.shell: |
+    PGPASSWORD="{{ db_password }}" psql -h "{{ db_host }}" -p "{{ db_port }}" -U "{{ db_user }}" \
+      -tAc "SHOW ssl;" 2>/dev/null | tr -d '[:space:]'
+  register: _db15_ssl
+  changed_when: false
+  failed_when: false
+  when: db_host | length > 0
+  no_log: true
+
+# CHK-DB-16: Database sizes
+- name: "CHK-DB-16 | Get database sizes"
+  ansible.builtin.shell: |
+    PGPASSWORD="{{ db_password }}" psql -h "{{ db_host }}" -p "{{ db_port }}" -U "{{ db_user }}" \
+      -tAc "SELECT datname || '=' || pg_size_pretty(pg_database_size(datname)) FROM pg_database WHERE datname NOT IN ('template0','template1','postgres');" 2>/dev/null || echo "unavailable"
+  register: _db16_sizes
+  changed_when: false
+  failed_when: false
+  when: db_host | length > 0
+  no_log: true
+
+# CHK-DB-17: pg_hba.conf coverage (PG15+ has pg_hba_file_rules)
+- name: "CHK-DB-17 | Check pg_hba.conf rules"
+  ansible.builtin.shell: |
+    PGPASSWORD="{{ db_password }}" psql -h "{{ db_host }}" -p "{{ db_port }}" -U "{{ db_user }}" \
+      -tAc "SELECT count(*) FROM pg_hba_file_rules;" 2>/dev/null | tr -d '[:space:]' || echo "unavailable"
+  register: _db17_hba
+  changed_when: false
+  failed_when: false
+  when: db_host | length > 0
+  no_log: true
+
+# CHK-DB-18: Replication status
+- name: "CHK-DB-18 | Check replication status"
+  ansible.builtin.shell: |
+    count=$(PGPASSWORD="{{ db_password }}" psql -h "{{ db_host }}" -p "{{ db_port }}" -U "{{ db_user }}" \
+      -tAc "SELECT count(*) FROM pg_stat_replication;" 2>/dev/null | tr -d '[:space:]')
+    echo "${count:-0}"
+  register: _db18_repl
+  changed_when: false
+  failed_when: false
+  when: db_host | length > 0
+  no_log: true
+
+# CHK-DB-19: WAL archiving
+- name: "CHK-DB-19 | Check WAL archive_mode"
+  ansible.builtin.shell: |
+    PGPASSWORD="{{ db_password }}" psql -h "{{ db_host }}" -p "{{ db_port }}" -U "{{ db_user }}" \
+      -tAc "SHOW archive_mode;" 2>/dev/null | tr -d '[:space:]'
+  register: _db19_wal
+  changed_when: false
+  failed_when: false
+  when: db_host | length > 0
+  no_log: true
+
+# CHK-DB-20: Unapplied migrations (informational — only works on running systems)
+- name: "CHK-DB-20 | Check unapplied migrations"
+  ansible.builtin.shell: |
+    for c in $(podman ps --format '{{ '{{' }}.Names{{ '}}' }}' 2>/dev/null | grep -iE 'controller|hub|eda|gateway' | head -4); do
+      unapplied=$(podman exec "$c" python3 -c "
+import django, os, sys
+os.environ.setdefault('DJANGO_SETTINGS_MODULE','settings')
+try:
+    django.setup()
+    from django.core.management import call_command
+    from io import StringIO
+    out=StringIO()
+    call_command('showmigrations','--plan',stdout=out)
+    print(sum(1 for l in out.getvalue().splitlines() if l.strip().startswith('[ ]')))
+except: print('n/a')
+" 2>/dev/null || echo "n/a")
+      echo "${c}=${unapplied}"
+    done
+  register: _db20_migrations
+  changed_when: false
+  failed_when: false
+
+# CHK-DB-21: DB user permissions
+- name: "CHK-DB-21 | Check DB user permissions"
+  ansible.builtin.shell: |
+    PGPASSWORD="{{ db_password }}" psql -h "{{ db_host }}" -p "{{ db_port }}" -U "{{ db_user }}" \
+      -tAc "SELECT rolsuper, rolcreatedb, rolcreaterole FROM pg_roles WHERE rolname='{{ db_user }}';" 2>/dev/null | tr -d '[:space:]'
+  register: _db21_perms
+  changed_when: false
+  failed_when: false
+  when: db_host | length > 0
+  no_log: true
+
+# CHK-DB-22: ICU support + datlocprovider (extended per addendum)
+- name: "CHK-DB-22 | Check ICU support and collation provider"
+  ansible.builtin.shell: |
+    # Basic ICU check
+    icu=$(PGPASSWORD="{{ db_password }}" psql -h "{{ db_host }}" -p "{{ db_port }}" -U "{{ db_user }}" \
+      -tAc "SELECT datcollate, datctype FROM pg_database WHERE datname='template1';" 2>/dev/null)
+    # Extended: datlocprovider (PG15+: 'i'=ICU, 'c'=libc)
+    providers=$(PGPASSWORD="{{ db_password }}" psql -h "{{ db_host }}" -p "{{ db_port }}" -U "{{ db_user }}" \
+      -tAc "SELECT datname || '=' || datlocprovider FROM pg_database WHERE datname NOT IN ('template0','template1','postgres');" 2>/dev/null || echo "unavailable")
+    echo "icu_collate=${icu}"
+    echo "providers=${providers}"
+  register: _db22_icu
+  changed_when: false
+  failed_when: false
+  when: db_host | length > 0
+  no_log: true
+
+# CHK-DB-23: [database] group absent from inventory (must not exist for external DB)
+- name: "CHK-DB-23 | Check [database] group absent from installer inventory"
+  ansible.builtin.shell: |
+    inv="{{ aap_installer_inventory }}"
+    if [ -r "$inv" ]; then
+      if grep -q '^\[database\]' "$inv" 2>/dev/null; then
+        echo "present_ERROR"
+      else
+        echo "absent_OK"
+      fi
+    else
+      echo "inventory_not_readable"
+    fi
+  register: _db23_dbgroup
+  changed_when: false
+  failed_when: false
+
+# CHK-DB-24: Password encryption (should be scram-sha-256)
+- name: "CHK-DB-24 | Check password_encryption"
+  ansible.builtin.shell: |
+    PGPASSWORD="{{ db_password }}" psql -h "{{ db_host }}" -p "{{ db_port }}" -U "{{ db_user }}" \
+      -tAc "SHOW password_encryption;" 2>/dev/null | tr -d '[:space:]'
+  register: _db24_passenc
+  changed_when: false
+  failed_when: false
+  when: db_host | length > 0
+  no_log: true
+
+# CHK-DB-25: max_connections vs installer default 1024
+# (Value captured by CHK-DB-10; comparison done in report template)
+
+# --- NEW ADDENDUM CHECKS ---
+
+# CHK-DB-26: External backup process exists (MANDATORY for PG16/17) — CRITICAL
+- name: "CHK-DB-26 | Check for external backup process (CRITICAL for PG16/17)"
+  ansible.builtin.shell: |
+    evidence="none"
+    # Check for pg_dump/pg_basebackup cron jobs
+    if crontab -l 2>/dev/null | grep -qiE 'pg_dump|pg_basebackup|pgbackrest|barman'; then
+      evidence="cron_job_found"
+    fi
+    # Check for recent backup files
+    for d in /var/backups/postgresql /var/lib/pgsql/backups /opt/backups {{ ansible_env.HOME | default('/home') }}/backups; do
+      if [ -d "$d" ]; then
+        recent=$(find "$d" -name '*.sql*' -o -name '*.dump' -o -name '*.backup' -mtime -7 2>/dev/null | head -1)
+        [ -n "$recent" ] && evidence="recent_backup_found|${recent}" && break
+      fi
+    done
+    # Check for WAL archiving as indirect evidence
+    wal=$(PGPASSWORD="{{ db_password }}" psql -h "{{ db_host }}" -p "{{ db_port }}" -U "{{ db_user }}" \
+      -tAc "SHOW archive_mode;" 2>/dev/null | tr -d '[:space:]')
+    [ "$wal" = "on" ] && evidence="${evidence}|wal_archiving_on"
+    echo "$evidence"
+  register: _db26_backup
+  changed_when: false
+  failed_when: false
+  when: db_host | length > 0
+  no_log: true
+
+# CHK-DB-27: DB host OS version & lifecycle (INFO/WARN, NEVER FAIL)
+- name: "CHK-DB-27 | Get DB host OS version"
+  ansible.builtin.slurp:
+    src: /etc/redhat-release
+  register: _db27_os_raw
+  failed_when: false
+  delegate_to: "{{ db_host }}"
+  when:
+    - db_host | length > 0
+    - db_host in groups.get('database', []) or db_host in ansible_play_hosts
+
+- name: "CHK-DB-27 | Fallback — read DB host OS via psql"
+  ansible.builtin.shell: |
+    # When we can't SSH to the DB host, try to get version info via SQL
+    os_info=$(PGPASSWORD="{{ db_password }}" psql -h "{{ db_host }}" -p "{{ db_port }}" -U "{{ db_user }}" \
+      -tAc "SHOW server_version;" 2>/dev/null | tr -d '[:space:]')
+    echo "pg_server_version=${os_info:-unknown}"
+  register: _db27_fallback
+  changed_when: false
+  failed_when: false
+  when:
+    - db_host | length > 0
+    - _db27_os_raw is not defined or _db27_os_raw is failed
+  no_log: true
+
+# CHK-DB-28: PG packaging origin (PGDG vs Red Hat)
+- name: "CHK-DB-28 | Check PG packaging origin"
+  ansible.builtin.shell: |
+    # Try to detect via psql server_version_num
+    ver=$(PGPASSWORD="{{ db_password }}" psql -h "{{ db_host }}" -p "{{ db_port }}" -U "{{ db_user }}" \
+      -tAc "SHOW server_version;" 2>/dev/null | tr -d '[:space:]')
+    echo "server_version=${ver:-unknown}"
+  register: _db28_origin
+  changed_when: false
+  failed_when: false
+  when: db_host | length > 0
+  no_log: true
+
+# CHK-DB-29: hstore AVAILABLE on server (pg_available_extensions) — CRITICAL
+- name: "CHK-DB-29 | Check hstore available in pg_available_extensions"
+  ansible.builtin.shell: |
+    result=$(PGPASSWORD="{{ db_password }}" psql -h "{{ db_host }}" -p "{{ db_port }}" -U "{{ db_user }}" \
+      -d "{{ _resolved_hub_db }}" \
+      -tAc "SELECT count(*) FROM pg_available_extensions WHERE name='hstore';" 2>/dev/null | tr -d '[:space:]')
+    [ "$result" = "1" ] && echo "available" || echo "not_available"
+  register: _db29_hstore_avail
+  changed_when: false
+  failed_when: false
+  when: db_host | length > 0
+  no_log: true
+
+# CHK-DB-30: hstore INSTALLED in hub DB (pg_extension) — CRITICAL
+# (Overlaps with CHK-DB-08 but with explicit CRITICAL severity and addendum wording)
+- name: "CHK-DB-30 | Verify hstore installed in hub DB (CRITICAL pre-install gate)"
+  ansible.builtin.shell: |
+    result=$(PGPASSWORD="{{ db_password }}" psql -h "{{ db_host }}" -p "{{ db_port }}" -U "{{ db_user }}" \
+      -d "{{ _resolved_hub_db }}" \
+      -tAc "SELECT extname || '=' || extversion FROM pg_extension WHERE extname='hstore';" 2>/dev/null | tr -d '[:space:]')
+    [ -n "$result" ] && echo "installed|${result}" || echo "NOT_INSTALLED"
+  register: _db30_hstore_installed
+  changed_when: false
+  failed_when: false
+  when: db_host | length > 0
+  no_log: true
+
+# --- Assemble all DB facts ---
+- name: "Set env_facts_ext_db"
+  ansible.builtin.set_fact:
+    env_facts_ext_db:
+      chk_db_01_type: "{{ (_db01_type.stdout | default('unknown|')).split('|')[0] }}"
+      chk_db_01_detail: "{{ (_db01_type.stdout | default('unknown|')).split('|')[1] | default('') }}"
+      chk_db_02_pg_version: "{{ _db02_version.stdout | default('unavailable') }}"
+      chk_db_03_connectivity: "{{ 'pass' if (_db03_conn.rc | default(1)) == 0 or 'STATUS=0' in (_db03_conn.stdout | default('')) else 'fail' }}"
+      chk_db_04_gateway_db: "{{ (_db0407_databases.stdout_lines | default([]) | select('match', '^gateway\\|') | first | default('gateway||unknown')).split('|')[2] }}"
+      chk_db_05_controller_db: "{{ (_db0407_databases.stdout_lines | default([]) | select('match', '^controller\\|') | first | default('controller||unknown')).split('|')[2] }}"
+      chk_db_06_hub_db: "{{ (_db0407_databases.stdout_lines | default([]) | select('match', '^hub\\|') | first | default('hub||unknown')).split('|')[2] }}"
+      chk_db_07_eda_db: "{{ (_db0407_databases.stdout_lines | default([]) | select('match', '^eda\\|') | first | default('eda||unknown')).split('|')[2] }}"
+      chk_db_08_hstore: "{{ (_db08_hstore.stdout | default('unknown|')).split('|')[0] }}"
+      chk_db_09_pg_trgm: "{{ (_db09_trgm.stdout | default('unknown|')).split('|')[0] }}"
+      chk_db_10_max_connections: "{{ _db10_maxconn.stdout | default('unknown') }}"
+      chk_db_11_shared_buffers: "{{ _db11_shared_buffers.stdout | default('unknown') }}"
+      chk_db_12_effective_cache_size: "{{ _db12_cache.stdout | default('unknown') }}"
+      chk_db_13_work_mem: "{{ _db13_workmem.stdout | default('unknown') }}"
+      chk_db_14_current_connections: "{{ _db14_currconn.stdout | default('unknown') }}"
+      chk_db_15_ssl: "{{ _db15_ssl.stdout | default('unknown') }}"
+      chk_db_16_db_sizes: "{{ _db16_sizes.stdout_lines | default([]) }}"
+      chk_db_17_hba_rules: "{{ _db17_hba.stdout | default('unavailable') }}"
+      chk_db_18_replication_count: "{{ _db18_repl.stdout | default('0') }}"
+      chk_db_19_wal_archive: "{{ _db19_wal.stdout | default('unknown') }}"
+      chk_db_20_migrations: "{{ _db20_migrations.stdout_lines | default([]) }}"
+      chk_db_21_user_perms: "{{ _db21_perms.stdout | default('unknown') }}"
+      chk_db_22_icu: "{{ _db22_icu.stdout_lines | default([]) | join('; ') }}"
+      chk_db_23_database_group: "{{ _db23_dbgroup.stdout | default('unknown') }}"
+      chk_db_24_password_encryption: "{{ _db24_passenc.stdout | default('unknown') }}"
+      chk_db_25_maxconn_vs_default: >-
+        {{ 'meets_default' if (_db10_maxconn.stdout | default('0') | int) >= 1024
+           else 'below_default' if (_db10_maxconn.stdout | default('0') | int) > 0
+           else 'unknown' }}
+      chk_db_26_backup_process: "{{ _db26_backup.stdout | default('unknown') }}"
+      chk_db_27_db_host_os: "{{ (_db27_os_raw.content | default('') | b64decode | trim) if _db27_os_raw is defined and _db27_os_raw.content is defined else (_db27_fallback.stdout | default('unknown')) }}"
+      chk_db_28_pg_origin: "{{ _db28_origin.stdout | default('unknown') }}"
+      chk_db_29_hstore_available: "{{ _db29_hstore_avail.stdout | default('unknown') }}"
+      chk_db_30_hstore_installed: "{{ (_db30_hstore_installed.stdout | default('unknown')).split('|')[0] }}"
+      chk_db_31_hub_db_name: "{{ _resolved_hub_db }}"
+      db_names: "{{ _db_names }}"
+      _evidence:
+        chk_db_01: "{{ (_db01_type.stdout | default('')) | truncate(200, True, '..') }}"
+        chk_db_02: "{{ _db02_version.stdout | default('') }}"
+        chk_db_03: "{{ 'psql connection test rc=' ~ (_db03_conn.rc | default('?')) }}"
+        chk_db_04: "(output redacted — no_log)"
+        chk_db_05: "(output redacted — no_log)"
+        chk_db_06: "(output redacted — no_log)"
+        chk_db_07: "(output redacted — no_log)"
+        chk_db_08: "(output redacted — no_log)"
+        chk_db_09: "(output redacted — no_log)"
+        chk_db_10: "(output redacted — no_log)"
+        chk_db_11: "(output redacted — no_log)"
+        chk_db_12: "(output redacted — no_log)"
+        chk_db_13: "(output redacted — no_log)"
+        chk_db_14: "(output redacted — no_log)"
+        chk_db_15: "(output redacted — no_log)"
+        chk_db_16: "(output redacted — no_log)"
+        chk_db_17: "(output redacted — no_log)"
+        chk_db_18: "(output redacted — no_log)"
+        chk_db_19: "(output redacted — no_log)"
+        chk_db_20: "(output redacted — no_log)"
+        chk_db_21: "(output redacted — no_log)"
+        chk_db_22: "(output redacted — no_log)"
+        chk_db_23: "{{ _db23_dbgroup.stdout | default('') }}"
+        chk_db_24: "(output redacted — no_log)"
+        chk_db_25: "(output redacted — no_log)"
+        chk_db_26: "{{ _db26_backup.stdout | default('') | truncate(200, True, '..') }}"
+        chk_db_27: "{{ (_db27_os_raw.content | default('') | b64decode | trim) if _db27_os_raw is defined and _db27_os_raw.content is defined else (_db27_fallback.stdout | default('')) }}"
+        chk_db_28: "{{ _db28_origin.stdout | default('') | truncate(200, True, '..') }}"
+        chk_db_29: "(output redacted — no_log)"
+        chk_db_30: "(output redacted — no_log)"
+        chk_db_31: "{{ 'resolved from: ' ~ aap_installer_inventory ~ ' → ' ~ _resolved_hub_db }}"

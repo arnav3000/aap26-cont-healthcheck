@@ -1,0 +1,201 @@
+---
+# OS & Infrastructure facts — CHK-OS-01 through CHK-OS-13
+# All checks are read-only.
+
+# CHK-OS-01: RHEL version
+- name: "CHK-OS-01 | Read RHEL release"
+  ansible.builtin.slurp:
+    src: /etc/redhat-release
+  register: _os01_release_raw
+  failed_when: false
+
+- name: "CHK-OS-01 | Parse RHEL version"
+  ansible.builtin.set_fact:
+    _os01_release: "{{ (_os01_release_raw.content | default('') | b64decode | trim) if _os01_release_raw.content is defined else 'unknown' }}"
+    _os01_version: "{{ (_os01_release_raw.content | default('') | b64decode | trim) | regex_search('[0-9]+\\.[0-9]+') | default('unknown') }}"
+
+# CHK-OS-02: Kernel version
+- name: "CHK-OS-02 | Get kernel version"
+  ansible.builtin.command: uname -r
+  register: _os02_kernel
+  changed_when: false
+
+# CHK-OS-03: Architecture
+- name: "CHK-OS-03 | Get architecture"
+  ansible.builtin.command: uname -m
+  register: _os03_arch
+  changed_when: false
+
+# CHK-OS-04: CPU cores (>= min_cpu_cores, uniform 4 per addendum)
+- name: "CHK-OS-04 | Get CPU core count"
+  ansible.builtin.command: nproc
+  register: _os04_nproc
+  changed_when: false
+
+# CHK-OS-05: Total RAM (>= min_ram_gb, uniform 16 GB; 32 GB if hub_seed+bundled+growth)
+- name: "CHK-OS-05 | Read meminfo for total RAM"
+  ansible.builtin.slurp:
+    src: /proc/meminfo
+  register: _os05_meminfo
+
+- name: "CHK-OS-05 | Parse RAM values"
+  ansible.builtin.set_fact:
+    _os05_ram_kb: "{{ (_os05_meminfo.content | b64decode | regex_search('MemTotal:\\s+(\\d+)', '\\1'))[0] | int }}"
+
+# CHK-OS-06: Disk usage per mount (threshold: 60 GB total per addendum)
+- name: "CHK-OS-06 | Get disk info for key mounts"
+  ansible.builtin.shell: |
+    set -o pipefail
+    seen=""
+    for mp in / /var /home /var/lib/containers "{{ ansible_env.HOME | default('/home/aap') }}"; do
+      [ -d "$mp" ] || continue
+      dev=$(df -P "$mp" 2>/dev/null | awk 'NR==2{print $1}')
+      case " $seen " in *" $dev "*) continue ;; esac
+      seen="$seen $dev"
+      df -BG "$mp" 2>/dev/null | awk -v mp="$mp" 'NR==2{gsub("G","",$2); gsub("G","",$4); gsub("%","",$5); printf "%s|%s|%s|%s\n", mp, $2, $4, $5}'
+    done
+  args:
+    executable: /bin/bash
+  register: _os06_disk
+  changed_when: false
+  failed_when: false
+
+# CHK-OS-07: XFS with d_type=true (required for overlay)
+- name: "CHK-OS-07 | Check XFS ftype on container storage"
+  ansible.builtin.shell: |
+    set -o pipefail
+    path="{{ ansible_env.HOME | default('/home/aap') }}/.local/share/containers"
+    [ -d "$path" ] || path="/var/lib/containers"
+    [ -d "$path" ] || { echo "path_not_found"; exit 0; }
+    fstype=$(df -T "$path" 2>/dev/null | awk 'NR==2{print $2}')
+    if [ "$fstype" = "xfs" ]; then
+      dev=$(df -P "$path" 2>/dev/null | awk 'NR==2{print $1}')
+      ftype=$(xfs_info "$dev" 2>/dev/null | grep -o 'ftype=[01]' || echo "ftype=unknown")
+      echo "${fstype}|${ftype}"
+    else
+      echo "${fstype}|n/a"
+    fi
+  args:
+    executable: /bin/bash
+  register: _os07_xfs
+  changed_when: false
+  failed_when: false
+
+# CHK-OS-08: RHSM registration
+- name: "CHK-OS-08 | Check subscription-manager status"
+  ansible.builtin.shell: subscription-manager identity 2>&1 | head -3
+  register: _os08_rhsm
+  changed_when: false
+  failed_when: false
+
+# CHK-OS-09: Required repos (baseos + appstream REQUIRED; AAP repo = INFO only)
+- name: "CHK-OS-09 | List enabled repos"
+  ansible.builtin.shell: |
+    set -o pipefail
+    if command -v dnf >/dev/null 2>&1; then
+      dnf repolist --enabled 2>/dev/null | tail -n +2 | awk '{print $1}'
+    elif command -v subscription-manager >/dev/null 2>&1; then
+      subscription-manager repos --list-enabled 2>/dev/null | awk '/Repo ID:/{print $NF}'
+    else
+      echo "unavailable"
+    fi
+  args:
+    executable: /bin/bash
+  register: _os09_repos
+  changed_when: false
+  failed_when: false
+
+# CHK-OS-09 sub-check: ansible-core present/installable
+- name: "CHK-OS-09 | Check ansible-core availability"
+  ansible.builtin.shell: |
+    if command -v ansible >/dev/null 2>&1; then
+      ansible --version 2>/dev/null | head -1
+    elif rpm -q ansible-core >/dev/null 2>&1; then
+      rpm -q ansible-core
+    elif command -v dnf >/dev/null 2>&1; then
+      dnf list available ansible-core 2>/dev/null | grep ansible-core | head -1 || echo "not_available"
+    else
+      echo "cannot_check"
+    fi
+  register: _os09_ansible_core
+  changed_when: false
+  failed_when: false
+
+# CHK-OS-10: FIPS mode
+- name: "CHK-OS-10 | Check FIPS mode"
+  ansible.builtin.slurp:
+    src: /proc/sys/crypto/fips_enabled
+  register: _os10_fips
+  failed_when: false
+
+# CHK-OS-11: Locale (must be UTF-8)
+- name: "CHK-OS-11 | Check locale"
+  ansible.builtin.shell: locale 2>/dev/null | grep '^LANG=' | head -1
+  register: _os11_locale
+  changed_when: false
+  failed_when: false
+
+# CHK-OS-12: Key RPM versions
+- name: "CHK-OS-12 | Get key RPM versions"
+  ansible.builtin.shell: |
+    for pkg in {{ key_rpms | join(' ') }}; do
+      ver=$(rpm -q --qf '%{NAME}-%{VERSION}-%{RELEASE}' "$pkg" 2>/dev/null) && echo "${pkg}=${ver}" || echo "${pkg}=not_installed"
+    done
+  register: _os12_rpms
+  changed_when: false
+  failed_when: false
+
+# CHK-OS-13: Disk IOPS >= 3000 (verified as official Table 2 per addendum)
+- name: "CHK-OS-13 | Check disk IOPS (fio)"
+  ansible.builtin.shell: |
+    if command -v fio >/dev/null 2>&1; then
+      iops=$(fio --name=iops_test --rw=randread --bs=4k --direct=1 --runtime=10 \
+        --time_based --size=128m --numjobs=1 --group_reporting \
+        --directory="{{ ansible_env.HOME | default('/home/aap') }}" \
+        --output-format=terse 2>/dev/null | cut -d';' -f8)
+      iops="${iops%%.*}"
+      echo "measured|${iops:-0}"
+    else
+      echo "fio_not_installed|0"
+    fi
+  register: _os13_iops
+  changed_when: false
+  failed_when: false
+
+# --- Assemble all OS facts into a single dict ---
+- name: "Set env_facts_os"
+  ansible.builtin.set_fact:
+    env_facts_os:
+      chk_os_01_rhel_release: "{{ _os01_release }}"
+      chk_os_01_rhel_version: "{{ _os01_version }}"
+      chk_os_02_kernel: "{{ _os02_kernel.stdout | default('unknown') }}"
+      chk_os_03_architecture: "{{ _os03_arch.stdout | default('unknown') }}"
+      chk_os_04_cpu_cores: "{{ _os04_nproc.stdout | default('0') | int }}"
+      chk_os_05_ram_total_kb: "{{ _os05_ram_kb }}"
+      chk_os_05_ram_total_gb: "{{ (_os05_ram_kb | int / 1024 / 1024) | round(1) }}"
+      chk_os_05_ram_total_mb: "{{ (_os05_ram_kb | int / 1024) | round(0, 'floor') | int }}"
+      chk_os_06_disk_info: "{{ _os06_disk.stdout_lines | default([]) }}"
+      chk_os_07_xfs_ftype: "{{ _os07_xfs.stdout | default('unknown') }}"
+      chk_os_08_rhsm: "{{ 'registered' if (_os08_rhsm.rc | default(1)) == 0 else 'not_registered' }}"
+      chk_os_08_rhsm_detail: "{{ _os08_rhsm.stdout | default('') }}"
+      chk_os_09_repos: "{{ _os09_repos.stdout_lines | default([]) }}"
+      chk_os_09_ansible_core: "{{ _os09_ansible_core.stdout | default('unknown') }}"
+      chk_os_10_fips: "{{ (_os10_fips.content | default('MA==') | b64decode | trim) == '1' }}"
+      chk_os_11_locale: "{{ _os11_locale.stdout | default('unknown') }}"
+      chk_os_12_rpm_versions: "{{ dict(_os12_rpms.stdout_lines | default([]) | map('split', '=', 1) | list) }}"
+      chk_os_13_iops_status: "{{ (_os13_iops.stdout | default('unknown|0')).split('|')[0] }}"
+      chk_os_13_iops_value: "{{ (_os13_iops.stdout | default('unknown|0')).split('|')[1] | default('0') | int }}"
+      _evidence:
+        chk_os_01: "{{ _os01_release | default('') }}"
+        chk_os_02: "{{ _os02_kernel.stdout | default('') }}"
+        chk_os_03: "{{ _os03_arch.stdout | default('') }}"
+        chk_os_04: "{{ _os04_nproc.stdout | default('') }}"
+        chk_os_05: "{{ 'MemTotal from /proc/meminfo: ' ~ _os05_ram_kb | default('0') ~ ' kB' }}"
+        chk_os_06: "{{ _os06_disk.stdout | default('') | truncate(200, True, '..') }}"
+        chk_os_07: "{{ _os07_xfs.stdout | default('') }}"
+        chk_os_08: "{{ _os08_rhsm.stdout | default('') | truncate(200, True, '..') }}"
+        chk_os_09: "{{ _os09_repos.stdout | default('') | truncate(200, True, '..') }}"
+        chk_os_10: "{{ 'fips_enabled=' ~ (_os10_fips.content | default('MA==') | b64decode | trim) }}"
+        chk_os_11: "{{ _os11_locale.stdout | default('') }}"
+        chk_os_12: "{{ _os12_rpms.stdout | default('') | truncate(200, True, '..') }}"
+        chk_os_13: "{{ _os13_iops.stdout | default('') }}"

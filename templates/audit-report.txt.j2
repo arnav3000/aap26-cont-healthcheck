@@ -1,0 +1,401 @@
+{# ------------------------------------------------------------------ #}
+{# AAP 2.6 Single-Environment Prerequisite Audit Report — Phase 1      #}
+{# Variables: env_name, groups, hostvars                               #}
+{# ------------------------------------------------------------------ #}
+{% set all_hosts = groups['all'] | default([]) %}
+{% set hub_hosts = groups.get('automationhub', []) %}
+{% set gw_hosts = groups.get('automationgateway', []) %}
+{% set ctrl_hosts = groups.get('automationcontroller', []) %}
+{% set eda_hosts = groups.get('automationeda', []) %}
+{% set exec_hosts = groups.get('execution_nodes', []) %}
+{% set redis_hosts = groups.get('redis', []) %}
+{% set db_hosts = groups.get('database', []) %}
+{% set W = 14 %}
+{% set L = 32 %}
+{% set S = 8 %}
+{% set V = 40 %}
+{# --- severity tracking --- #}
+{% set ns = namespace(pass_count=0, warn_count=0, fail_count=0, unknown_count=0, issues=[]) %}
+{# --- macro: evaluate and render a check row --- #}
+{% macro chk_row(chk_id, label, value, status, detail='') -%}
+{%-   if status == 'PASS' -%}{% set ns.pass_count = ns.pass_count + 1 -%}
+{%-   elif status == 'WARN' -%}{% set ns.warn_count = ns.warn_count + 1 -%}
+{%-   elif status == 'FAIL' -%}{% set ns.fail_count = ns.fail_count + 1 -%}
+{%-   elif status == 'UNKNOWN' -%}{% set ns.unknown_count = ns.unknown_count + 1 -%}
+{%-   endif -%}
+{%-   if status in ['FAIL', 'WARN'] and detail | length > 0 -%}
+{%-     set sev = 'CRITICAL' if status == 'FAIL' else 'HIGH' -%}
+{%-     set _ = ns.issues.append({'id': chk_id, 'sev': sev, 'status': status, 'msg': detail}) -%}
+{%-   endif -%}
+{{ "%-*s" | format(W, chk_id) }}{{ "%-*s" | format(L, label) }}{{ "%-*s" | format(S, status) }}{{ value | string | truncate(V, True, '..') }}
+{%- endmacro %}
+============================================================================
+AAP 2.6 Prerequisite Audit Report — Phase 1
+Environment: {{ env_name | upper }}
+Nodes: {{ all_hosts | length }} ({{ gw_hosts | length }} gw, {{ ctrl_hosts | length }} ctrl, {{ hub_hosts | length }} hub, {{ eda_hosts | length }} eda, {{ exec_hosts | length }} exec, {{ redis_hosts | length }} redis, {{ db_hosts | length }} db)
+Generated: {{ ansible_date_time.iso8601 | default(lookup('pipe', 'date -u +%Y-%m-%dT%H:%M:%SZ')) }}
+============================================================================
+
+SUPPORTABILITY NOTE:
+{{ supportability_statement | default('(not loaded — check roles/env_facts/defaults/main.yml)') }}
+============================================================================
+
+== OS & Infrastructure (CHK-OS-01..13) ==
+{{ "%-*s" | format(W, "ID") }}{{ "%-*s" | format(L, "Check") }}{{ "%-*s" | format(S, "Status") }}Value
+{{ "-" * (W + L + S + V) }}
+{% for host in all_hosts %}
+{% if host not in db_hosts %}
+{% set os = hostvars[host]['env_facts_os'] | default({}) %}
+{% set hostname_short = host | regex_replace('\..*$', '') %}
+{% if all_hosts | length > 1 %}
+  --- {{ hostname_short }} ---
+{% endif %}
+{# CHK-OS-01 #}
+{% set ver = os.chk_os_01_rhel_version | default('') %}
+{% set ver_parts = ver.split('.') if ver else [] %}
+{% set major = ver_parts[0] | default('0') | int %}
+{% set minor = ver_parts[1] | default('0') | int %}
+{% if ver | length == 0 %}
+{% set st = 'UNKNOWN' %}
+{% elif major > baseline_rhel_min_major | int %}
+{% set st = 'PASS' %}
+{% elif major == baseline_rhel_min_major | int and minor >= baseline_rhel_min_minor | int %}
+{% set st = 'PASS' %}
+{% else %}
+{% set st = 'FAIL' %}
+{% endif %}
+{{ chk_row('CHK-OS-01', 'RHEL Version (>=' ~ baseline_rhel_min_major ~ '.' ~ baseline_rhel_min_minor ~ ')', os.chk_os_01_rhel_release | default(ver) | default('N/A'), st, 'RHEL ' ~ ver ~ ' below minimum ' ~ baseline_rhel_min_major ~ '.' ~ baseline_rhel_min_minor if st == 'FAIL' else '') }}
+{# CHK-OS-02 #}
+{% set kver = os.chk_os_02_kernel | default('') %}
+{{ chk_row('CHK-OS-02', 'Kernel', kver if kver else 'N/A', 'PASS' if kver else 'UNKNOWN') }}
+{# CHK-OS-03 #}
+{% set arch = os.chk_os_03_architecture | default('') %}
+{% set arch_ok = arch in ['x86_64', 'aarch64', 's390x', 'ppc64le'] %}
+{{ chk_row('CHK-OS-03', 'Architecture', arch if arch else 'N/A', 'PASS' if arch_ok else ('FAIL' if arch else 'UNKNOWN'), 'Unsupported architecture: ' ~ arch if (arch and not arch_ok) else '') }}
+{# CHK-OS-04 #}
+{% set cpus = os.chk_os_04_cpu_cores | default(0) | int %}
+{% set cpu_st = 'PASS' if cpus >= (min_cpu_cores | int) else ('FAIL' if cpus > 0 else 'UNKNOWN') %}
+{{ chk_row('CHK-OS-04', 'CPU Cores (min ' ~ min_cpu_cores ~ ')', cpus | string ~ ' cores', cpu_st, 'CPU cores=' ~ cpus ~ ' below minimum ' ~ min_cpu_cores if cpu_st == 'FAIL' else '') }}
+{# CHK-OS-05 #}
+{% set ram = os.chk_os_05_ram_total_gb | default(0) | float %}
+{% set ram_req = min_ram_gb | int %}
+{% set ram_st = 'PASS' if ram >= ram_req else ('FAIL' if ram > 0 else 'UNKNOWN') %}
+{{ chk_row('CHK-OS-05', 'RAM (min ' ~ ram_req ~ ' GB)', ram | round(1) | string ~ ' GB', ram_st, 'RAM=' ~ ram | round(1) ~ 'GB below minimum ' ~ ram_req ~ 'GB' if ram_st == 'FAIL' else '') }}
+{# CHK-OS-06 #}
+{% set disks = os.chk_os_06_disk_info | default([]) %}
+{{ chk_row('CHK-OS-06', 'Disk (min ' ~ min_disk_gb ~ ' GB)', disks | length | string ~ ' mount(s) checked', 'PASS' if disks | length > 0 else 'UNKNOWN') }}
+{# CHK-OS-07 #}
+{% set ftype = os.chk_os_07_xfs_ftype | default('') %}
+{% set ftype_st = 'PASS' if 'ftype=1' in ftype else ('WARN' if ftype else 'UNKNOWN') %}
+{{ chk_row('CHK-OS-07', 'XFS d_type (ftype=1)', ftype if ftype else 'N/A', ftype_st, 'XFS ftype not set — overlay2 requires ftype=1' if ftype_st == 'WARN' else '') }}
+{# CHK-OS-08 #}
+{% set rhsm = os.chk_os_08_rhsm | default('') %}
+{% set rhsm_st = 'PASS' if 'registered' in (rhsm | lower) else ('FAIL' if rhsm else 'UNKNOWN') %}
+{{ chk_row('CHK-OS-08', 'RHSM Registered', rhsm if rhsm else 'N/A', rhsm_st, 'System not registered with RHSM' if rhsm_st == 'FAIL' else '') }}
+{# CHK-OS-09 #}
+{% set repos = os.chk_os_09_repos | default([]) %}
+{% set has_baseos = repos | select('search', 'baseos') | list | length > 0 %}
+{% set has_appstream = repos | select('search', 'appstream') | list | length > 0 %}
+{% set repos_st = 'PASS' if (has_baseos and has_appstream) else ('FAIL' if repos | length > 0 else 'UNKNOWN') %}
+{% set missing = [] %}
+{% if not has_baseos %}{% set _ = missing.append('baseos') %}{% endif %}
+{% if not has_appstream %}{% set _ = missing.append('appstream') %}{% endif %}
+{{ chk_row('CHK-OS-09', 'Required Repos', ('baseos+appstream' if repos_st == 'PASS' else 'MISSING: ' ~ missing | join(',')), repos_st, 'Missing required repos: ' ~ missing | join(', ') if repos_st == 'FAIL' else '') }}
+{% set has_aap = repos | select('search', 'ansible-automation') | list | length > 0 %}
+{{ chk_row('CHK-OS-09', '  AAP RPM Repo (INFO)', 'Enabled' if has_aap else 'Not enabled', 'PASS' if has_aap else 'WARN', 'AAP RPM repo not enabled — optional for containerized' if not has_aap else '') }}
+{% set acore = os.chk_os_09_ansible_core | default('') %}
+{{ chk_row('CHK-OS-09', '  ansible-core', acore if acore else 'N/A', 'PASS' if acore else 'WARN') }}
+{# CHK-OS-10 #}
+{% set fips = os.chk_os_10_fips | default('') %}
+{% set fips_disp = 'Enabled' if (fips | string | lower) in ['true', '1', 'yes'] else ('Disabled' if fips != '' else 'N/A') %}
+{{ chk_row('CHK-OS-10', 'FIPS Mode (INFO)', fips_disp, 'PASS') }}
+{# CHK-OS-11 #}
+{% set locale = os.chk_os_11_locale | default('') %}
+{% set locale_ok = 'utf' in (locale | lower) or 'UTF' in locale %}
+{{ chk_row('CHK-OS-11', 'Locale (UTF-8)', locale if locale else 'N/A', 'PASS' if locale_ok else ('WARN' if locale else 'UNKNOWN'), 'Locale not UTF-8: ' ~ locale if (locale and not locale_ok) else '') }}
+{# CHK-OS-12 #}
+{% set rpms = os.chk_os_12_rpm_versions | default({}) %}
+{% for pkg in key_rpms | default(['podman', 'container-selinux', 'ansible-core']) %}
+{% set ver = rpms.get(pkg, '') %}
+{% set rpm_st = 'PASS' if ver else 'WARN' %}
+{{ chk_row('CHK-OS-12', '  RPM: ' ~ pkg, ver if ver else 'not installed', rpm_st, pkg ~ ' not installed' if not ver else '') }}
+{% endfor %}
+{# CHK-OS-13 #}
+{% set iops_status = os.chk_os_13_iops_status | default('') %}
+{% set iops_val = os.chk_os_13_iops_value | default(0) | int %}
+{% if iops_status == 'measured' %}
+{% set iops_st = 'PASS' if iops_val >= (min_disk_iops | int) else 'FAIL' %}
+{% set iops_disp = iops_val | string ~ ' IOPS' %}
+{% else %}
+{% set iops_st = 'UNKNOWN' %}
+{% set iops_disp = 'fio not installed' %}
+{% endif %}
+{{ chk_row('CHK-OS-13', 'Disk IOPS (min ' ~ min_disk_iops ~ ')', iops_disp, iops_st, 'IOPS=' ~ iops_val ~ ' below minimum ' ~ min_disk_iops if iops_st == 'FAIL' else ('Install fio to measure IOPS' if iops_st == 'UNKNOWN' else '')) }}
+{% endif %}
+{% endfor %}
+
+== SELinux (CHK-SE-01..10) ==
+{{ "%-*s" | format(W, "ID") }}{{ "%-*s" | format(L, "Check") }}{{ "%-*s" | format(S, "Status") }}Value
+{{ "-" * (W + L + S + V) }}
+{% for host in all_hosts %}
+{% if host not in db_hosts %}
+{% set se = hostvars[host]['env_facts_selinux'] | default({}) %}
+{% set hostname_short = host | regex_replace('\..*$', '') %}
+{% if all_hosts | length > 1 %}
+  --- {{ hostname_short }} ---
+{% endif %}
+{# CHK-SE-01 #}
+{% set mode = se.chk_se_01_runtime_mode | default('') %}
+{% if mode | lower == baseline_selinux_required %}
+{% set se01_st = 'PASS' %}
+{% elif mode | lower == 'permissive' %}
+{% set se01_st = 'WARN' %}
+{% elif mode | length > 0 %}
+{% set se01_st = 'FAIL' %}
+{% else %}
+{% set se01_st = 'UNKNOWN' %}
+{% endif %}
+{{ chk_row('CHK-SE-01', 'Runtime Mode (enforcing)', mode if mode else 'N/A', se01_st, 'SELinux mode=' ~ mode ~ ' — must be enforcing' if se01_st == 'FAIL' else ('SELinux permissive — should be enforcing' if se01_st == 'WARN' else '')) }}
+{# CHK-SE-02 #}
+{% set cfg = se.chk_se_02_config_mode | default('') %}
+{% set se02_st = 'PASS' if cfg | lower == 'enforcing' else ('WARN' if cfg else 'UNKNOWN') %}
+{{ chk_row('CHK-SE-02', 'Persistent Config', cfg if cfg else 'N/A', se02_st, 'Persistent config=' ~ cfg ~ ' — will revert on reboot' if se02_st == 'WARN' else '') }}
+{# CHK-SE-03 #}
+{% set cse = se.chk_se_03_container_selinux | default('') %}
+{% set se03_st = 'PASS' if cse else 'FAIL' %}
+{{ chk_row('CHK-SE-03', 'container-selinux', cse if cse else 'not installed', se03_st, 'container-selinux not installed' if se03_st == 'FAIL' else '') }}
+{# CHK-SE-04 #}
+{% set cmc = se.chk_se_04_container_manage_cgroup | default('') %}
+{% set se04_st = 'PASS' if cmc | lower == 'on' else ('FAIL' if cmc else 'UNKNOWN') %}
+{{ chk_row('CHK-SE-04', 'container_manage_cgroup', cmc if cmc else 'N/A', se04_st, 'container_manage_cgroup=off — setsebool -P container_manage_cgroup on' if se04_st == 'FAIL' else '') }}
+{# CHK-SE-05 #}
+{% set cca = se.chk_se_05_container_connect_any | default('') %}
+{% set se05_st = 'PASS' if cca | lower == 'on' else ('FAIL' if cca else 'UNKNOWN') %}
+{{ chk_row('CHK-SE-05', 'container_connect_any', cca if cca else 'N/A', se05_st, 'container_connect_any=off — external DB/Redis blocked. Fix: setsebool -P container_connect_any on' if se05_st == 'FAIL' else '') }}
+{# CHK-SE-06/07/08 #}
+{% set ctxs = se.get('chk_se_06_07_08_file_contexts', {}) %}
+{% for path in ctxs.keys() | list | sort %}
+{% set ctx = ctxs[path] %}
+{% set ctx_ok = 'container_file_t' in (ctx | default('')) %}
+{{ chk_row('CHK-SE-06+', 'Context: ' ~ path | truncate(22, True, '..'), ctx | default('N/A') | truncate(38, True, '..'), 'PASS' if ctx_ok else 'WARN', 'SELinux context missing container_file_t on ' ~ path if not ctx_ok else '') }}
+{% endfor %}
+{# CHK-SE-09 #}
+{% set denials = se.chk_se_09_denial_count | default(0) | int %}
+{% set se09_st = 'PASS' if denials == 0 else 'WARN' %}
+{{ chk_row('CHK-SE-09', 'AVC Denials Today', denials | string, se09_st, denials | string ~ ' AVC denials — investigate with ausearch' if denials > 0 else '') }}
+{# CHK-SE-10 #}
+{% set pol = se.chk_se_10_policy_type | default('') %}
+{% set se10_st = 'PASS' if pol | lower == 'targeted' else ('WARN' if pol else 'UNKNOWN') %}
+{{ chk_row('CHK-SE-10', 'Policy Type (targeted)', pol if pol else 'N/A', se10_st, 'Policy=' ~ pol ~ ' — expected targeted' if (pol and pol | lower != 'targeted') else '') }}
+{% endif %}
+{% endfor %}
+
+== Automation Hub HA (CHK-HUB-01..19) ==
+{{ "%-*s" | format(W, "ID") }}{{ "%-*s" | format(L, "Check") }}{{ "%-*s" | format(S, "Status") }}Value
+{{ "-" * (W + L + S + V) }}
+{% if hub_hosts | length == 0 %}
+  (No hosts in [automationhub] group — hub checks skipped)
+{% set ns.unknown_count = ns.unknown_count + 19 %}
+{% else %}
+{# CHK-HUB-01 #}
+{% set hub_count = hub_hosts | length %}
+{% set hub01_st = 'PASS' if hub_count >= 2 else 'WARN' %}
+{{ chk_row('CHK-HUB-01', 'Hub Node Count (HA>=2)', hub_count | string ~ (' (HA)' if hub_count >= 2 else ' (standalone)'), hub01_st, 'Single hub node — not HA' if hub01_st == 'WARN' else '') }}
+{% for host in hub_hosts %}
+{% set ha = hostvars[host]['env_facts_hub_ha'] | default({}) %}
+{% set hostname_short = host | regex_replace('\..*$', '') %}
+{% if hub_hosts | length > 1 %}
+  --- {{ hostname_short }} ---
+{% endif %}
+{# CHK-HUB-02..19 per hub node #}
+{% for chk in [
+  {'id': 'CHK-HUB-02', 'label': 'Shared Storage Type', 'key': 'chk_hub_02_storage_type', 'pass_vals': ['nfs', 's3', 'azure'], 'fail_msg': 'No shared storage detected — required for HA'},
+  {'id': 'CHK-HUB-03', 'label': 'NFS Mount Status', 'key': 'chk_hub_03_nfs_status', 'pass_vals': ['mounted'], 'fail_msg': 'NFS not mounted for Pulp/Hub storage'},
+  {'id': 'CHK-HUB-04', 'label': 'NFS Mount Options', 'key': 'chk_hub_04_nfs_options', 'pass_vals': [], 'fail_msg': ''},
+  {'id': 'CHK-HUB-05', 'label': 'NFS Server Connectivity', 'key': 'chk_hub_05_nfs_connectivity', 'pass_vals': [], 'fail_msg': ''},
+  {'id': 'CHK-HUB-06', 'label': 'Shared Path', 'key': 'chk_hub_06_shared_path', 'pass_vals': [], 'fail_msg': ''},
+  {'id': 'CHK-HUB-07', 'label': 'NFS Write Test', 'key': 'chk_hub_07_write_test', 'pass_vals': ['pass'], 'fail_msg': 'NFS write test failed — hub cannot write to shared storage'},
+  {'id': 'CHK-HUB-08', 'label': 'S3 Configuration', 'key': 'chk_hub_08_s3_config', 'pass_vals': [], 'fail_msg': ''},
+  {'id': 'CHK-HUB-09', 'label': 'Pulp Permissions', 'key': 'chk_hub_09_permissions', 'pass_vals': [], 'fail_msg': ''},
+  {'id': 'CHK-HUB-10', 'label': 'Pulp SELinux Context', 'key': 'chk_hub_10_selinux_context', 'pass_vals': [], 'fail_msg': ''},
+  {'id': 'CHK-HUB-11', 'label': 'Pulp Storage Free', 'key': 'chk_hub_11_storage_free', 'pass_vals': [], 'fail_msg': ''},
+  {'id': 'CHK-HUB-12', 'label': 'Redis Connectivity', 'key': 'chk_hub_12_redis_conn', 'pass_vals': [], 'fail_msg': ''},
+  {'id': 'CHK-HUB-13', 'label': 'Redis Type', 'key': 'chk_hub_13_redis_type', 'pass_vals': [], 'fail_msg': ''},
+  {'id': 'CHK-HUB-14', 'label': 'Hub-to-Hub TCP 8444', 'key': 'chk_hub_14_hub2hub_8444', 'pass_vals': [], 'fail_msg': ''},
+  {'id': 'CHK-HUB-15', 'label': 'TLS Cert SAN', 'key': 'chk_hub_15_tls_san', 'pass_vals': [], 'fail_msg': ''},
+  {'id': 'CHK-HUB-16', 'label': 'Cert Fingerprint', 'key': 'chk_hub_16_cert_fingerprint', 'pass_vals': [], 'fail_msg': ''},
+  {'id': 'CHK-HUB-17', 'label': 'GPG Signing', 'key': 'chk_hub_17_gpg_signing', 'pass_vals': [], 'fail_msg': ''},
+  {'id': 'CHK-HUB-18', 'label': 'Pulp Status API', 'key': 'chk_hub_18_pulp_api_status', 'pass_vals': ['200'], 'fail_msg': 'Pulp API not responding'},
+  {'id': 'CHK-HUB-19', 'label': 'LB Health', 'key': 'chk_hub_19_lb_health', 'pass_vals': [], 'fail_msg': ''}
+] %}
+{% set val = ha.get(chk.key, '') | string %}
+{% if val in ['', 'n/a', 'skipped'] and chk.pass_vals | length == 0 %}
+{% set st = 'PASS' if val not in ['', 'n/a'] else 'UNKNOWN' %}
+{% elif chk.pass_vals | length > 0 %}
+{% set found_pass = [] %}
+{% for pv in chk.pass_vals %}{% if pv in val %}{% set _ = found_pass.append(1) %}{% endif %}{% endfor %}
+{% set st = 'PASS' if found_pass | length > 0 else ('FAIL' if val not in ['', 'n/a', 'skipped'] else 'UNKNOWN') %}
+{% else %}
+{% set st = 'PASS' if val not in ['', 'n/a', 'skipped', 'not_configured', 'not_found', 'no_nfs', 'unknown'] else 'UNKNOWN' %}
+{% endif %}
+{{ chk_row(chk.id, chk.label, val | truncate(V, True, '..') if val else 'N/A', st, chk.fail_msg if st == 'FAIL' else '') }}
+{% endfor %}
+{% endfor %}
+{% endif %}
+
+== External Database (CHK-DB-01..31) ==
+{{ "%-*s" | format(W, "ID") }}{{ "%-*s" | format(L, "Check") }}{{ "%-*s" | format(S, "Status") }}Value
+{{ "-" * (W + L + S + V) }}
+{% set rep_host = (all_hosts | difference(db_hosts)) | first | default('') %}
+{% if rep_host == '' %}
+  (No AAP component hosts found — DB checks skipped)
+{% set ns.unknown_count = ns.unknown_count + 31 %}
+{% elif not (check_external_db | default(true) | bool) %}
+  (External DB checks disabled — use -e check_external_db=true)
+{% set ns.unknown_count = ns.unknown_count + 31 %}
+{% else %}
+{% set db = hostvars[rep_host]['env_facts_ext_db'] | default({}) %}
+{% if db | length == 0 %}
+  (No DB facts gathered — check db_host configuration)
+{% set ns.unknown_count = ns.unknown_count + 31 %}
+{% else %}
+{# CHK-DB-01 #}
+{% set db01 = db.chk_db_01_type | default('') %}
+{% set db01_st = 'PASS' if db01 == 'external' else ('FAIL' if db01 else 'UNKNOWN') %}
+{{ chk_row('CHK-DB-01', 'DB Type (external)', db01 if db01 else 'N/A', db01_st, 'Database type=' ~ db01 ~ ' — must be external for production' if db01_st == 'FAIL' else '') }}
+{# CHK-DB-02 #}
+{% set pgver = db.chk_db_02_pg_version | default('') %}
+{% set pgmajor = pgver.split('.')[0] | default('0') %}
+{% set pg_ok = pgmajor in (baseline_pg_versions_pass | default(['15','16','17'])) %}
+{% set db02_st = 'PASS' if pg_ok else ('FAIL' if pgver else 'UNKNOWN') %}
+{{ chk_row('CHK-DB-02', 'PostgreSQL Version (15/16/17)', pgver if pgver else 'N/A', db02_st, 'PG version=' ~ pgver ~ ' not in supported list' if db02_st == 'FAIL' else '') }}
+{# CHK-DB-03 #}
+{% set conn = db.chk_db_03_connectivity | default('') %}
+{% set db03_st = 'PASS' if conn | lower == 'ok' else ('FAIL' if conn else 'UNKNOWN') %}
+{{ chk_row('CHK-DB-03', 'Connectivity', conn | upper if conn else 'N/A', db03_st, 'Cannot connect to database on port ' ~ db_port if db03_st == 'FAIL' else '') }}
+{# CHK-DB-04..07: required databases #}
+{% for dbchk in [
+  {'id': 'CHK-DB-04', 'label': 'Gateway DB', 'key': 'chk_db_04_gateway_db'},
+  {'id': 'CHK-DB-05', 'label': 'Controller DB', 'key': 'chk_db_05_controller_db'},
+  {'id': 'CHK-DB-06', 'label': 'Hub DB', 'key': 'chk_db_06_hub_db'},
+  {'id': 'CHK-DB-07', 'label': 'EDA DB', 'key': 'chk_db_07_eda_db'}
+] %}
+{% set val = db.get(dbchk.key, '') %}
+{% set st = 'PASS' if val and val != 'unknown' else ('WARN' if val == 'unknown' else 'UNKNOWN') %}
+{{ chk_row(dbchk.id, dbchk.label, val if val else 'N/A', st) }}
+{% endfor %}
+{# CHK-DB-08 #}
+{% set hstore = db.chk_db_08_hstore | default('') %}
+{% set db08_st = 'PASS' if hstore | lower == 'installed' else ('FAIL' if hstore else 'UNKNOWN') %}
+{{ chk_row('CHK-DB-08', 'hstore (hub DB)', hstore if hstore else 'N/A', db08_st, 'hstore NOT installed in hub DB — CREATE EXTENSION hstore;' if db08_st == 'FAIL' else '') }}
+{# CHK-DB-09 #}
+{% set trgm = db.chk_db_09_pg_trgm | default('') %}
+{% set db09_st = 'PASS' if trgm | lower == 'installed' else ('WARN' if trgm else 'UNKNOWN') %}
+{{ chk_row('CHK-DB-09', 'pg_trgm', trgm if trgm else 'N/A', db09_st) }}
+{# CHK-DB-10..13: PG tuning parameters #}
+{% set maxconn = db.chk_db_10_max_connections | default('') %}
+{% set maxconn_val = maxconn | int if maxconn else 0 %}
+{% set db10_st = 'PASS' if maxconn_val >= (baseline_max_connections_min | default(200) | int) else ('WARN' if maxconn else 'UNKNOWN') %}
+{{ chk_row('CHK-DB-10', 'max_connections (>=' ~ baseline_max_connections_min | default(200) ~ ')', maxconn if maxconn else 'N/A', db10_st, 'max_connections=' ~ maxconn ~ ' below recommended ' ~ baseline_max_connections_min | default(200) if db10_st == 'WARN' else '') }}
+{{ chk_row('CHK-DB-11', 'shared_buffers', db.chk_db_11_shared_buffers | default('N/A'), 'PASS' if db.chk_db_11_shared_buffers | default('') else 'UNKNOWN') }}
+{{ chk_row('CHK-DB-12', 'effective_cache_size', db.chk_db_12_effective_cache_size | default('N/A'), 'PASS' if db.chk_db_12_effective_cache_size | default('') else 'UNKNOWN') }}
+{{ chk_row('CHK-DB-13', 'work_mem', db.chk_db_13_work_mem | default('N/A'), 'PASS' if db.chk_db_13_work_mem | default('') else 'UNKNOWN') }}
+{# CHK-DB-14 #}
+{{ chk_row('CHK-DB-14', 'Current Connections', db.chk_db_14_current_connections | default('N/A'), 'PASS' if db.chk_db_14_current_connections | default('') else 'UNKNOWN') }}
+{# CHK-DB-15 #}
+{% set ssl = db.chk_db_15_ssl | default('') %}
+{% set db15_st = 'PASS' if ssl | lower == 'on' else ('WARN' if ssl else 'UNKNOWN') %}
+{{ chk_row('CHK-DB-15', 'SSL', ssl if ssl else 'N/A', db15_st, 'SSL not enabled on database' if db15_st == 'WARN' else '') }}
+{# CHK-DB-16 (INFO) #}
+{% set sizes = db.chk_db_16_db_sizes | default([]) %}
+{{ chk_row('CHK-DB-16', 'DB Sizes (INFO)', sizes | length | string ~ ' databases', 'PASS') }}
+{# CHK-DB-17 #}
+{{ chk_row('CHK-DB-17', 'pg_hba Rules', db.chk_db_17_hba_rules | default('N/A') | truncate(V, True, '..'), 'PASS' if db.chk_db_17_hba_rules | default('') else 'UNKNOWN') }}
+{# CHK-DB-18 #}
+{{ chk_row('CHK-DB-18', 'Replication Peers', db.chk_db_18_replication_count | default('N/A'), 'PASS' if db.chk_db_18_replication_count | default('') else 'UNKNOWN') }}
+{# CHK-DB-19 #}
+{{ chk_row('CHK-DB-19', 'WAL Archiving', db.chk_db_19_wal_archive | default('N/A'), 'PASS' if db.chk_db_19_wal_archive | default('') else 'UNKNOWN') }}
+{# CHK-DB-20 (INFO) #}
+{% set mig = db.chk_db_20_migrations | default([]) %}
+{{ chk_row('CHK-DB-20', 'Migrations (INFO)', mig | join(',') | truncate(V, True, '..') if mig else 'none', 'PASS') }}
+{# CHK-DB-21 #}
+{{ chk_row('CHK-DB-21', 'User Permissions', db.chk_db_21_user_perms | default('N/A'), 'PASS' if db.chk_db_21_user_perms | default('') else 'UNKNOWN') }}
+{# CHK-DB-22 #}
+{{ chk_row('CHK-DB-22', 'ICU Support', db.chk_db_22_icu | default('N/A') | truncate(V, True, '..'), 'PASS' if db.chk_db_22_icu | default('') else 'UNKNOWN') }}
+{# CHK-DB-23 #}
+{% set dbgrp = db.chk_db_23_database_group | default('') %}
+{% set db23_st = 'PASS' if dbgrp | lower == 'absent' else ('WARN' if dbgrp else 'UNKNOWN') %}
+{{ chk_row('CHK-DB-23', '[database] Group Absent', dbgrp if dbgrp else 'N/A', db23_st, '[database] group in installer inventory — external DB must NOT be in this group' if db23_st == 'WARN' else '') }}
+{# CHK-DB-24 #}
+{% set pwenc = db.chk_db_24_password_encryption | default('') %}
+{% set db24_st = 'PASS' if pwenc == 'scram-sha-256' else ('WARN' if pwenc else 'UNKNOWN') %}
+{{ chk_row('CHK-DB-24', 'Password Encryption', pwenc if pwenc else 'N/A', db24_st, 'password_encryption=' ~ pwenc ~ ' — should be scram-sha-256' if db24_st == 'WARN' else '') }}
+{# CHK-DB-25 #}
+{{ chk_row('CHK-DB-25', 'max_conn vs 1024 default', db.chk_db_25_maxconn_vs_default | default('N/A'), 'PASS' if db.chk_db_25_maxconn_vs_default | default('') else 'UNKNOWN') }}
+{# CHK-DB-26 CRITICAL #}
+{% set backup = db.chk_db_26_backup_process | default('') %}
+{% set db26_st = 'FAIL' if 'none' in backup else ('PASS' if backup else 'UNKNOWN') %}
+{{ chk_row('CHK-DB-26', 'External Backup Process', backup | truncate(V, True, '..') if backup else 'N/A', db26_st, 'NO external backup — PG16/17 invisible to AAP backup playbook. MUST configure pg_dump/pg_basebackup.' if db26_st == 'FAIL' else '') }}
+{# CHK-DB-27 INFO/WARN never FAIL #}
+{% set dbos = db.chk_db_27_db_host_os | default('') %}
+{% set db27_st = 'PASS' if dbos else 'UNKNOWN' %}
+{{ chk_row('CHK-DB-27', 'DB Host OS (INFO)', dbos | truncate(V, True, '..') if dbos else 'N/A', db27_st) }}
+{# CHK-DB-28 #}
+{% set origin = db.chk_db_28_pg_origin | default('') %}
+{{ chk_row('CHK-DB-28', 'PG Origin/Packaging', origin | truncate(V, True, '..') if origin else 'N/A', 'PASS' if origin else 'UNKNOWN') }}
+{# CHK-DB-29 CRITICAL #}
+{% set hstore_avail = db.chk_db_29_hstore_available | default('') %}
+{% set db29_st = 'PASS' if hstore_avail == 'available' else ('FAIL' if hstore_avail == 'not_available' else 'UNKNOWN') %}
+{{ chk_row('CHK-DB-29', 'hstore Available', hstore_avail if hstore_avail else 'N/A', db29_st, 'hstore NOT available — install postgresql*-contrib on DB host' if db29_st == 'FAIL' else '') }}
+{# CHK-DB-30 CRITICAL #}
+{% set hstore_inst = db.chk_db_30_hstore_installed | default('') %}
+{% set db30_st = 'PASS' if hstore_inst | lower == 'installed' else ('FAIL' if hstore_inst else 'UNKNOWN') %}
+{{ chk_row('CHK-DB-30', 'hstore Installed (CRIT)', hstore_inst if hstore_inst else 'N/A', db30_st, 'hstore NOT installed in hub DB — migration WILL FAIL. Run: CREATE EXTENSION hstore;' if db30_st == 'FAIL' else '') }}
+{# CHK-DB-31 #}
+{% set hubdbname = db.chk_db_31_hub_db_name | default('') %}
+{{ chk_row('CHK-DB-31', 'Hub DB Name (resolved)', hubdbname if hubdbname else 'N/A', 'PASS' if hubdbname and hubdbname != 'unknown' else 'UNKNOWN') }}
+{% endif %}
+{% endif %}
+
+== Per-Node Summary ==
+{% for host in all_hosts %}
+{% set os = hostvars[host].get('env_facts_os', {}) %}
+{% set se = hostvars[host].get('env_facts_selinux', {}) %}
+  {{ host }}:
+    OS: {{ os.chk_os_01_rhel_release | default('N/A') }}  Kernel: {{ os.chk_os_02_kernel | default('N/A') }}
+    CPU: {{ os.chk_os_04_cpu_cores | default('?') }} cores  RAM: {{ os.chk_os_05_ram_total_gb | default('?') }} GB
+    SELinux: {{ se.chk_se_01_runtime_mode | default('N/A') }}  Policy: {{ se.chk_se_10_policy_type | default('N/A') }}
+{% endfor %}
+
+============================================================================
+ISSUES REQUIRING ATTENTION (Priority Order)
+============================================================================
+{% set critical = ns.issues | selectattr('sev', 'equalto', 'CRITICAL') | list %}
+{% set high = ns.issues | selectattr('sev', 'equalto', 'HIGH') | list %}
+{% set n = namespace(i=1) %}
+
+{% if critical | length > 0 %}
+CRITICAL (must fix before installation):
+{% for item in critical %}
+  {{ n.i }}. [{{ item.status }}] {{ item.id }}: {{ item.msg }}
+{% set n.i = n.i + 1 %}
+{% endfor %}
+{% endif %}
+
+{% if high | length > 0 %}
+HIGH (should fix):
+{% for item in high %}
+  {{ n.i }}. [{{ item.status }}] {{ item.id }}: {{ item.msg }}
+{% set n.i = n.i + 1 %}
+{% endfor %}
+{% endif %}
+
+{% if ns.issues | length == 0 %}
+  No issues detected — all checks passed or informational.
+{% endif %}
+
+============================================================================
+Summary: {{ ns.pass_count }} PASS, {{ ns.warn_count }} WARN, {{ ns.fail_count }} FAIL, {{ ns.unknown_count }} UNKNOWN
+Total checks evaluated: {{ ns.pass_count + ns.warn_count + ns.fail_count + ns.unknown_count }}
+Issues flagged: {{ ns.issues | length }}
+============================================================================

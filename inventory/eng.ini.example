@@ -1,0 +1,43 @@
+# AAP 2.6 Containerized — ENG Environment Inventory
+#
+# Copy to inventory/eng.ini and edit hostnames.
+# Usage:
+#   ansible-playbook -i inventory/eng.ini aap26-env-audit.yml \
+#     -e "env_name=eng" --ask-vault-pass
+
+[automationgateway]
+eng-gw01.example.com
+eng-gw02.example.com
+eng-gw03.example.com
+eng-gw04.example.com
+
+[automationcontroller]
+# eng-ctrl01.example.com
+# eng-ctrl02.example.com
+
+[automationhub]
+eng-hub01.example.com
+eng-hub02.example.com
+
+[automationeda]
+# eng-eda01.example.com
+
+[execution_nodes]
+# eng-exec01.example.com
+
+[redis]
+eng-redis01.example.com
+eng-redis02.example.com
+eng-redis03.example.com
+eng-redis04.example.com
+eng-redis05.example.com
+eng-redis06.example.com
+
+[database]
+eng-db01.example.com
+
+[all:vars]
+ansible_user=aap
+db_port=25011
+db_user={{ vault_db_user }}
+db_password={{ vault_db_password }}

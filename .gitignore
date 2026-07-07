@@ -1,0 +1,9 @@
+# Vault credentials — NEVER commit the real file
+group_vars/all/vault_credentials.yml
+vault_credentials.yml
+
+# Reports output
+reports/
+
+# Ansible retry files
+*.retry

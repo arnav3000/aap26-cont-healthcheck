@@ -1,0 +1,370 @@
+---
+# Automation Hub HA facts — CHK-HUB-01 through CHK-HUB-19
+# All checks are read-only EXCEPT CHK-HUB-07 (NFS write test:
+# creates and removes one test file on shared storage).
+
+# CHK-HUB-01: Hub node count (>1 = HA mode)
+# Resolved in the report template from inventory group membership.
+# We record whether this host is in a hub group.
+- name: "CHK-HUB-01 | Detect hub role from group membership"
+  ansible.builtin.set_fact:
+    _hub01_is_hub: "{{ group_names | select('search', '_hub') | list | length > 0 }}"
+
+# CHK-HUB-02: Shared storage type (NFS / S3 / Azure / none)
+- name: "CHK-HUB-02 | Detect shared storage type"
+  ansible.builtin.shell: |
+    storage_type="none"
+    # Check NFS mounts
+    if mount 2>/dev/null | grep -qE 'type nfs'; then
+      storage_type="nfs"
+    fi
+    # Check S3 env vars in hub containers
+    for c in $(podman ps --format '{{ '{{' }}.Names{{ '}}' }}' 2>/dev/null | grep -iE 'hub|pulp' || true); do
+      if podman exec "$c" env 2>/dev/null | grep -qiE 'AWS_|S3_|hub_storage_backend.*s3'; then
+        storage_type="s3"
+        break
+      fi
+      if podman exec "$c" env 2>/dev/null | grep -qiE 'AZURE_|hub_storage_backend.*azure'; then
+        storage_type="azure"
+        break
+      fi
+    done
+    echo "$storage_type"
+  register: _hub02_storage_type
+  changed_when: false
+  failed_when: false
+  when: _hub01_is_hub | bool
+
+# CHK-HUB-03: NFS mount present (must be on all hub nodes)
+- name: "CHK-HUB-03 | Check NFS mounts for Pulp/Hub storage"
+  ansible.builtin.shell: |
+    set -o pipefail
+    mounts=$(mount 2>/dev/null | grep -E 'type nfs' | grep -iE 'pulp|hub|shared|{{ hub_shared_data_path | default("NOMATCH") }}' || true)
+    if [ -n "$mounts" ]; then
+      echo "mounted|${mounts}"
+    else
+      all_nfs=$(mount 2>/dev/null | grep -E 'type nfs' || true)
+      if [ -n "$all_nfs" ]; then
+        echo "nfs_present_no_pulp|${all_nfs}"
+      else
+        echo "no_nfs|none"
+      fi
+    fi
+  args:
+    executable: /bin/bash
+  register: _hub03_nfs
+  changed_when: false
+  failed_when: false
+  when: _hub01_is_hub | bool
+
+# CHK-HUB-04: NFS mount options (default per docs: rw,sync,hard)
+- name: "CHK-HUB-04 | Check NFS mount options"
+  ansible.builtin.shell: |
+    set -o pipefail
+    mount 2>/dev/null | grep -E 'type nfs' | head -1 | sed 's/.*(\(.*\))/\1/'
+  args:
+    executable: /bin/bash
+  register: _hub04_nfs_opts
+  changed_when: false
+  failed_when: false
+  when: _hub01_is_hub | bool
+
+# CHK-HUB-05: NFS server connectivity (showmount)
+- name: "CHK-HUB-05 | Check NFS server connectivity"
+  ansible.builtin.shell: |
+    nfs_host=$(mount 2>/dev/null | grep -E 'type nfs' | head -1 | awk -F: '{print $1}')
+    if [ -n "$nfs_host" ]; then
+      if command -v showmount >/dev/null 2>&1; then
+        showmount -e "$nfs_host" 2>&1 | head -3
+        echo "STATUS=$?"
+      else
+        timeout 3 bash -c "echo >/dev/tcp/${nfs_host}/2049" 2>/dev/null && echo "tcp_reachable" || echo "tcp_unreachable"
+      fi
+    else
+      echo "no_nfs_host"
+    fi
+  register: _hub05_nfs_conn
+  changed_when: false
+  failed_when: false
+  when: _hub01_is_hub | bool
+
+# CHK-HUB-06: Shared path consistency (hub_shared_data_path must be identical)
+# Recorded per host; consistency validated in report template.
+- name: "CHK-HUB-06 | Record hub shared data path"
+  ansible.builtin.shell: |
+    # Try to read from installer inventory
+    inv="{{ aap_installer_inventory }}"
+    if [ -r "$inv" ]; then
+      sdp=$(awk -F= '/^hub_shared_data_path/{gsub(/^[[:space:]]+|[[:space:]]+$/,"",$2); print $2}' "$inv" 2>/dev/null)
+      [ -n "$sdp" ] && echo "$sdp" && exit 0
+    fi
+    # Fallback: detect from NFS mount
+    mp=$(mount 2>/dev/null | grep -E 'type nfs' | grep -iE 'pulp|hub|shared' | awk '{print $3}' | head -1)
+    [ -n "$mp" ] && echo "$mp" || echo "not_configured"
+  register: _hub06_shared_path
+  changed_when: false
+  failed_when: false
+  when: _hub01_is_hub | bool
+
+# CHK-HUB-07: NFS write test (creates and removes one test file)
+- name: "CHK-HUB-07 | NFS write test"
+  ansible.builtin.shell: |
+    shared_path="{{ hub_shared_data_path | default('') }}"
+    if [ -z "$shared_path" ]; then
+      shared_path=$(mount 2>/dev/null | grep -E 'type nfs' | grep -iE 'pulp|hub|shared' | awk '{print $3}' | head -1)
+    fi
+    if [ -n "$shared_path" ] && [ -d "$shared_path" ]; then
+      testfile="${shared_path}/.healthcheck_test_$(hostname -s)_$$"
+      if touch "$testfile" 2>/dev/null; then
+        rm -f "$testfile" 2>/dev/null
+        echo "pass"
+      else
+        echo "write_failed"
+      fi
+    else
+      echo "no_shared_path"
+    fi
+  register: _hub07_write_test
+  changed_when: false
+  failed_when: false
+  when: _hub01_is_hub | bool
+
+# CHK-HUB-08: S3 configuration
+- name: "CHK-HUB-08 | Check S3 configuration in hub containers"
+  ansible.builtin.shell: |
+    found=""
+    for c in $(podman ps --format '{{ '{{' }}.Names{{ '}}' }}' 2>/dev/null | grep -iE 'hub|pulp' || true); do
+      s3vars=$(podman exec "$c" env 2>/dev/null | grep -iE 'AWS_ACCESS_KEY_ID|AWS_S3_ENDPOINT_URL|AWS_S3_REGION_NAME' || true)
+      [ -n "$s3vars" ] && found="$s3vars" && break
+    done
+    [ -n "$found" ] && echo "configured" || echo "not_configured"
+  register: _hub08_s3
+  changed_when: false
+  failed_when: false
+  when: _hub01_is_hub | bool
+
+# CHK-HUB-09: Pulp storage permissions (expect pulp:pulp 755)
+- name: "CHK-HUB-09 | Check Pulp storage permissions"
+  ansible.builtin.shell: |
+    for p in /var/lib/pulp "{{ ansible_env.HOME | default('/home/aap') }}/aap/pulp" "{{ hub_shared_data_path | default('NOMATCH') }}"; do
+      if [ -d "$p" ]; then
+        owner=$(stat -c '%U:%G' "$p" 2>/dev/null || echo 'unknown')
+        perms=$(stat -c '%a' "$p" 2>/dev/null || echo 'unknown')
+        echo "${p}|${owner}|${perms}"
+        exit 0
+      fi
+    done
+    echo "not_found|n/a|n/a"
+  register: _hub09_perms
+  changed_when: false
+  failed_when: false
+  when: _hub01_is_hub | bool
+
+# CHK-HUB-10: Pulp storage SELinux context (expect container_file_t)
+- name: "CHK-HUB-10 | Check Pulp storage SELinux context"
+  ansible.builtin.shell: |
+    for p in /var/lib/pulp "{{ ansible_env.HOME | default('/home/aap') }}/aap/pulp" "{{ hub_shared_data_path | default('NOMATCH') }}"; do
+      if [ -d "$p" ]; then
+        ctx=$(ls -dZ "$p" 2>/dev/null | awk '{print $1}')
+        echo "${p}|${ctx}"
+        exit 0
+      fi
+    done
+    echo "not_found|n/a"
+  register: _hub10_selinux
+  changed_when: false
+  failed_when: false
+  when: _hub01_is_hub | bool
+
+# CHK-HUB-11: Pulp storage free space
+- name: "CHK-HUB-11 | Check Pulp storage free space"
+  ansible.builtin.shell: |
+    for p in /var/lib/pulp "{{ ansible_env.HOME | default('/home/aap') }}/aap/pulp" "{{ hub_shared_data_path | default('NOMATCH') }}"; do
+      if [ -d "$p" ]; then
+        df -BG "$p" 2>/dev/null | awk -v mp="$p" 'NR==2{gsub("G","",$2); gsub("G","",$4); gsub("%","",$5); printf "%s|%s|%s|%s\n", mp, $2, $4, $5}'
+        exit 0
+      fi
+    done
+    echo "not_found|0|0|0"
+  register: _hub11_free
+  changed_when: false
+  failed_when: false
+  when: _hub01_is_hub | bool
+
+# CHK-HUB-12: Redis connectivity from hub
+- name: "CHK-HUB-12 | Test Redis connectivity from hub node"
+  ansible.builtin.shell: |
+    # Try container-local redis
+    rc=$(podman ps --format '{{ '{{' }}.Names{{ '}}' }}' 2>/dev/null | grep -i redis | head -1)
+    if [ -n "$rc" ]; then
+      pong=$(podman exec "$rc" redis-cli ping 2>/dev/null)
+      [ "$pong" = "PONG" ] && echo "local_container|pass" || echo "local_container|fail"
+    else
+      # Try external redis via TCP
+      for rh in $(getent hosts $(hostname -f) 2>/dev/null | awk '{print $1}'); do
+        timeout 3 bash -c "echo >/dev/tcp/${rh}/6379" 2>/dev/null && echo "external|pass" && exit 0
+      done
+      echo "external|untested"
+    fi
+  register: _hub12_redis
+  changed_when: false
+  failed_when: false
+  when: _hub01_is_hub | bool
+
+# CHK-HUB-13: Redis type (local container vs external)
+- name: "CHK-HUB-13 | Determine Redis type"
+  ansible.builtin.shell: |
+    rc=$(podman ps --format '{{ '{{' }}.Names{{ '}}' }}' 2>/dev/null | grep -i redis | head -1)
+    [ -n "$rc" ] && echo "local_container" || echo "external"
+  register: _hub13_redis_type
+  changed_when: false
+  failed_when: false
+  when: _hub01_is_hub | bool
+
+# CHK-HUB-14: Hub-to-Hub connectivity TCP 8444 (corrected from 24816 per addendum)
+- name: "CHK-HUB-14 | Test Hub-to-Hub TCP 8444"
+  ansible.builtin.shell: |
+    results=""
+    {% for h in groups.get('automationhub', []) %}
+    {% if h != inventory_hostname %}
+    if timeout 3 bash -c "echo >/dev/tcp/{{ h }}/8444" 2>/dev/null; then
+      results="${results}{{ h }}:pass,"
+    else
+      results="${results}{{ h }}:fail,"
+    fi
+    {% endif %}
+    {% endfor %}
+    echo "${results:-no_peers}"
+  register: _hub14_hub2hub
+  changed_when: false
+  failed_when: false
+  when: _hub01_is_hub | bool
+
+# CHK-HUB-15: TLS cert SAN includes all hub FQDNs
+- name: "CHK-HUB-15 | Check TLS cert SAN coverage"
+  ansible.builtin.shell: |
+    for certpath in {{ ansible_env.HOME | default('/home/aap') }}/aap/tls/hub*.crt \
+                     {{ ansible_env.HOME | default('/home/aap') }}/aap/tls/extracted/*.crt \
+                     /etc/pki/tls/certs/hub*.crt; do
+      if [ -f "$certpath" ]; then
+        san=$(openssl x509 -in "$certpath" -noout -text 2>/dev/null | grep -A1 'Subject Alternative Name' | tail -1 | tr -d ' ')
+        echo "${certpath}|${san}"
+        exit 0
+      fi
+    done
+    echo "no_cert_found|n/a"
+  register: _hub15_san
+  changed_when: false
+  failed_when: false
+  when: _hub01_is_hub | bool
+
+# CHK-HUB-16: TLS cert consistency (fingerprint)
+- name: "CHK-HUB-16 | Get TLS cert fingerprint for consistency check"
+  ansible.builtin.shell: |
+    for certpath in {{ ansible_env.HOME | default('/home/aap') }}/aap/tls/hub*.crt \
+                     /etc/pki/tls/certs/hub*.crt; do
+      if [ -f "$certpath" ]; then
+        fp=$(openssl x509 -in "$certpath" -noout -fingerprint -sha256 2>/dev/null | cut -d= -f2)
+        echo "${fp}"
+        exit 0
+      fi
+    done
+    echo "no_cert_found"
+  register: _hub16_cert_fp
+  changed_when: false
+  failed_when: false
+  when: _hub01_is_hub | bool
+
+# CHK-HUB-17: GPG signing key
+- name: "CHK-HUB-17 | Check GPG signing configuration"
+  ansible.builtin.shell: |
+    inv="{{ aap_installer_inventory }}"
+    signing="disabled"
+    if [ -r "$inv" ]; then
+      if grep -q 'hub_collection_signing=true' "$inv" 2>/dev/null; then
+        key=$(awk -F= '/^hub_collection_signing_key/{print $2}' "$inv" 2>/dev/null | tr -d ' ')
+        if [ -n "$key" ] && [ -f "$key" ]; then
+          signing="enabled|key_exists"
+        else
+          signing="enabled|key_missing"
+        fi
+      fi
+    fi
+    echo "$signing"
+  register: _hub17_gpg
+  changed_when: false
+  failed_when: false
+  when: _hub01_is_hub | bool
+
+# CHK-HUB-18: Pulp status API
+- name: "CHK-HUB-18 | Query Pulp status API"
+  ansible.builtin.shell: |
+    code=$(curl -sk -o /dev/null -m 10 -w '%{http_code}' 'https://localhost:8444/api/galaxy/pulp/api/v3/status/' 2>/dev/null)
+    echo "${code:-000}"
+  register: _hub18_pulp_api
+  changed_when: false
+  failed_when: false
+  when: _hub01_is_hub | bool
+
+# CHK-HUB-19: Load balancer health endpoint
+- name: "CHK-HUB-19 | Check load balancer health"
+  ansible.builtin.shell: |
+    inv="{{ aap_installer_inventory }}"
+    lb_url=""
+    if [ -r "$inv" ]; then
+      lb_url=$(awk -F= '/^gateway_main_url/{gsub(/^[[:space:]]+|[[:space:]]+$/,"",$2); print $2}' "$inv" 2>/dev/null)
+    fi
+    if [ -n "$lb_url" ]; then
+      code=$(curl -sk -o /dev/null -m 10 -w '%{http_code}' "${lb_url}/api/galaxy/pulp/api/v3/status/" 2>/dev/null)
+      echo "configured|${code:-000}"
+    else
+      echo "not_configured|n/a"
+    fi
+  register: _hub19_lb
+  changed_when: false
+  failed_when: false
+  when: _hub01_is_hub | bool
+
+# --- Assemble Hub HA facts ---
+- name: "Set env_facts_hub_ha"
+  ansible.builtin.set_fact:
+    env_facts_hub_ha:
+      chk_hub_01_is_hub_node: "{{ _hub01_is_hub }}"
+      chk_hub_02_storage_type: "{{ _hub02_storage_type.stdout | default('n/a') }}"
+      chk_hub_03_nfs_status: "{{ (_hub03_nfs.stdout | default('n/a')).split('|')[0] }}"
+      chk_hub_04_nfs_options: "{{ _hub04_nfs_opts.stdout | default('n/a') }}"
+      chk_hub_05_nfs_connectivity: "{{ _hub05_nfs_conn.stdout | default('n/a') }}"
+      chk_hub_06_shared_path: "{{ _hub06_shared_path.stdout | default('not_configured') }}"
+      chk_hub_07_write_test: "{{ _hub07_write_test.stdout | default('skipped') }}"
+      chk_hub_08_s3_config: "{{ _hub08_s3.stdout | default('n/a') }}"
+      chk_hub_09_permissions: "{{ _hub09_perms.stdout | default('not_found|n/a|n/a') }}"
+      chk_hub_10_selinux_context: "{{ _hub10_selinux.stdout | default('not_found|n/a') }}"
+      chk_hub_11_storage_free: "{{ _hub11_free.stdout | default('not_found|0|0|0') }}"
+      chk_hub_12_redis_conn: "{{ _hub12_redis.stdout | default('untested') }}"
+      chk_hub_13_redis_type: "{{ _hub13_redis_type.stdout | default('unknown') }}"
+      chk_hub_14_hub2hub_8444: "{{ _hub14_hub2hub.stdout | default('skipped') }}"
+      chk_hub_15_tls_san: "{{ _hub15_san.stdout | default('unknown') }}"
+      chk_hub_16_cert_fingerprint: "{{ _hub16_cert_fp.stdout | default('unknown') }}"
+      chk_hub_17_gpg_signing: "{{ _hub17_gpg.stdout | default('unknown') }}"
+      chk_hub_18_pulp_api_status: "{{ _hub18_pulp_api.stdout | default('000') }}"
+      chk_hub_19_lb_health: "{{ _hub19_lb.stdout | default('not_configured|n/a') }}"
+      _evidence:
+        chk_hub_01: "{{ 'group membership: automationhub' }}"
+        chk_hub_02: "{{ _hub02_storage_type.stdout | default('') }}"
+        chk_hub_03: "{{ _hub03_nfs.stdout | default('') | truncate(200, True, '..') }}"
+        chk_hub_04: "{{ _hub04_nfs_opts.stdout | default('') }}"
+        chk_hub_05: "{{ _hub05_nfs_conn.stdout | default('') | truncate(200, True, '..') }}"
+        chk_hub_06: "{{ _hub06_shared_path.stdout | default('') }}"
+        chk_hub_07: "{{ _hub07_write_test.stdout | default('') }}"
+        chk_hub_08: "{{ _hub08_s3.stdout | default('') }}"
+        chk_hub_09: "{{ _hub09_perms.stdout | default('') }}"
+        chk_hub_10: "{{ _hub10_selinux.stdout | default('') }}"
+        chk_hub_11: "{{ _hub11_free.stdout | default('') }}"
+        chk_hub_12: "{{ _hub12_redis.stdout | default('') }}"
+        chk_hub_13: "{{ _hub13_redis_type.stdout | default('') }}"
+        chk_hub_14: "{{ _hub14_hub2hub.stdout | default('') }}"
+        chk_hub_15: "{{ _hub15_san.stdout | default('') | truncate(200, True, '..') }}"
+        chk_hub_16: "{{ _hub16_cert_fp.stdout | default('') }}"
+        chk_hub_17: "{{ _hub17_gpg.stdout | default('') }}"
+        chk_hub_18: "{{ _hub18_pulp_api.stdout | default('') }}"
+        chk_hub_19: "{{ _hub19_lb.stdout | default('') }}"

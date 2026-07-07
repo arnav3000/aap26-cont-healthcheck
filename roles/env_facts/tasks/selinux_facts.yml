@@ -1,0 +1,117 @@
+---
+# SELinux facts — CHK-SE-01 through CHK-SE-10
+# All checks are read-only.
+
+# CHK-SE-01: Runtime mode (must be Enforcing)
+- name: "CHK-SE-01 | Get SELinux runtime mode"
+  ansible.builtin.command: getenforce
+  register: _se01_mode
+  changed_when: false
+  failed_when: false
+
+# CHK-SE-02: Persistent config (must be enforcing)
+- name: "CHK-SE-02 | Read SELinux persistent config"
+  ansible.builtin.shell: |
+    set -o pipefail
+    awk -F= '/^[[:space:]]*SELINUX=/{print $2}' /etc/selinux/config 2>/dev/null | tr -d '[:space:]'
+  args:
+    executable: /bin/bash
+  register: _se02_config
+  changed_when: false
+  failed_when: false
+
+# CHK-SE-03: container-selinux version
+- name: "CHK-SE-03 | Get container-selinux version"
+  ansible.builtin.shell: rpm -q --qf '%{VERSION}-%{RELEASE}' container-selinux 2>/dev/null || echo 'not_installed'
+  register: _se03_cselinux
+  changed_when: false
+  failed_when: false
+
+# CHK-SE-04: container_manage_cgroup boolean
+# CHK-SE-05: container_connect_any boolean (CRITICAL for external DB/Redis)
+- name: "CHK-SE-04/05 | Check SELinux booleans"
+  ansible.builtin.shell: |
+    for bool in {{ selinux_booleans | join(' ') }}; do
+      val=$(getsebool "$bool" 2>/dev/null | awk -F'-->' '{print $NF}' | tr -d ' ') || val="unavailable"
+      echo "${bool}=${val}"
+    done
+  register: _se0405_bools
+  changed_when: false
+  failed_when: false
+
+# CHK-SE-06: File context on shared storage (must be container_file_t)
+# CHK-SE-07: File context on AAP data (~/aap/)
+# CHK-SE-08: File context on Podman storage (~/.local/share/containers/)
+- name: "CHK-SE-06/07/08 | Check SELinux file contexts on key paths"
+  ansible.builtin.shell: |
+    for p in {{ selinux_check_paths | join(' ') }}{% if hub_shared_data_path | default('') | length > 0 %} {{ hub_shared_data_path }}{% endif %}; do
+      if [ -e "$p" ]; then
+        ctx=$(ls -dZ "$p" 2>/dev/null | awk '{print $1}')
+        echo "${p}=${ctx}"
+      else
+        echo "${p}=path_not_found"
+      fi
+    done
+  register: _se060708_contexts
+  changed_when: false
+  failed_when: false
+
+# CHK-SE-09: Recent AVC denials (report only)
+- name: "CHK-SE-09 | Scan for recent AVC denials"
+  ansible.builtin.shell: |
+    count=0
+    if command -v ausearch >/dev/null 2>&1; then
+      count=$(ausearch -m AVC,USER_AVC,SELINUX_ERR -ts today 2>/dev/null | grep -ci 'denied' || echo 0)
+      echo "ausearch|${count}"
+    elif command -v journalctl >/dev/null 2>&1 && journalctl -n0 >/dev/null 2>&1; then
+      count=$(journalctl --since today 2>/dev/null | grep -ciE 'avc:[[:space:]]*denied|SELinux is preventing' || echo 0)
+      echo "journal|${count}"
+    else
+      echo "no_access|0"
+    fi
+  register: _se09_denials
+  changed_when: false
+  failed_when: false
+
+# CHK-SE-10: SELinux policy version
+- name: "CHK-SE-10 | Get SELinux policy type and version"
+  ansible.builtin.shell: |
+    set -o pipefail
+    if command -v sestatus >/dev/null 2>&1; then
+      pol=$(sestatus 2>/dev/null | awk -F: '/Loaded policy name|Policy from config file/{gsub(/^[ \t]+/,"",$2); print $2}' | head -1)
+      ver=$(sestatus 2>/dev/null | awk -F: '/Policy MLS status/{gsub(/^[ \t]+/,"",$2); print $2}' | head -1)
+      echo "${pol:-unknown}|${ver:-unknown}"
+    else
+      echo "sestatus_unavailable|unknown"
+    fi
+  args:
+    executable: /bin/bash
+  register: _se10_policy
+  changed_when: false
+  failed_when: false
+
+# --- Assemble all SELinux facts ---
+- name: "Set env_facts_selinux"
+  ansible.builtin.set_fact:
+    env_facts_selinux:
+      chk_se_01_runtime_mode: "{{ _se01_mode.stdout | default('unknown') }}"
+      chk_se_02_config_mode: "{{ _se02_config.stdout | default('unknown') }}"
+      chk_se_03_container_selinux: "{{ _se03_cselinux.stdout | default('not_installed') }}"
+      chk_se_04_container_manage_cgroup: "{{ (dict(_se0405_bools.stdout_lines | default([]) | map('split', '=', 1) | list)).get('container_manage_cgroup', 'unavailable') }}"
+      chk_se_05_container_connect_any: "{{ (dict(_se0405_bools.stdout_lines | default([]) | map('split', '=', 1) | list)).get('container_connect_any', 'unavailable') }}"
+      chk_se_06_07_08_file_contexts: "{{ dict(_se060708_contexts.stdout_lines | default([]) | map('split', '=', 1) | list) }}"
+      chk_se_09_denial_source: "{{ (_se09_denials.stdout | default('unknown|0')).split('|')[0] }}"
+      chk_se_09_denial_count: "{{ (_se09_denials.stdout | default('unknown|0')).split('|')[1] | default('0') | int }}"
+      chk_se_10_policy_type: "{{ (_se10_policy.stdout | default('unknown|unknown')).split('|')[0] }}"
+      chk_se_10_policy_mls: "{{ (_se10_policy.stdout | default('unknown|unknown')).split('|')[1] }}"
+      _evidence:
+        chk_se_01: "{{ _se01_mode.stdout | default('') }}"
+        chk_se_02: "{{ _se02_config.stdout | default('') }}"
+        chk_se_03: "{{ _se03_cselinux.stdout | default('') }}"
+        chk_se_04: "{{ _se0405_bools.stdout | default('') }}"
+        chk_se_05: "{{ _se0405_bools.stdout | default('') }}"
+        chk_se_06: "{{ _se060708_contexts.stdout | default('') | truncate(200, True, '..') }}"
+        chk_se_07: "{{ _se060708_contexts.stdout | default('') | truncate(200, True, '..') }}"
+        chk_se_08: "{{ _se060708_contexts.stdout | default('') | truncate(200, True, '..') }}"
+        chk_se_09: "{{ _se09_denials.stdout | default('') }}"
+        chk_se_10: "{{ _se10_policy.stdout | default('') }}"

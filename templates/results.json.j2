@@ -1,0 +1,357 @@
+{# ------------------------------------------------------------------ #}
+{# AAP 2.6 Single-Environment Audit — Machine-Readable Results         #}
+{# Produces one JSON object with per-check entries for offline diff.   #}
+{#                                                                     #}
+{# Fields per check:                                                   #}
+{#   check_id    — CHK-* identifier                                    #}
+{#   description — what the check validates                            #}
+{#   status      — worst-case across nodes: PASS/WARN/FAIL/UNKNOWN    #}
+{#   nodes       — per-node value and status                           #}
+{#   evidence    — raw command output snippet (truncated)              #}
+{#   source      — where the value came from:                         #}
+{#     "system"           shell command on the target host             #}
+{#     "inventory"        Ansible inventory or installer inventory     #}
+{#     "system_vs_default" system value compared to role default       #}
+{# ------------------------------------------------------------------ #}
+{% set all_hosts = groups['all'] | default([]) %}
+{% set hub_hosts = groups.get('automationhub', []) %}
+{% set db_hosts = groups.get('database', []) %}
+{% set aap_hosts = all_hosts | difference(db_hosts) %}
+{% set rep_host = aap_hosts | first | default('') %}
+{# --- source classification per check --- #}
+{% set source_map = {
+  'CHK-OS-01': 'system_vs_default',
+  'CHK-OS-02': 'system',
+  'CHK-OS-03': 'system',
+  'CHK-OS-04': 'system_vs_default',
+  'CHK-OS-05': 'system_vs_default',
+  'CHK-OS-06': 'system_vs_default',
+  'CHK-OS-07': 'system',
+  'CHK-OS-08': 'system',
+  'CHK-OS-09': 'system_vs_default',
+  'CHK-OS-10': 'system',
+  'CHK-OS-11': 'system',
+  'CHK-OS-12': 'system',
+  'CHK-OS-13': 'system_vs_default',
+  'CHK-SE-01': 'system_vs_default',
+  'CHK-SE-02': 'system_vs_default',
+  'CHK-SE-03': 'system',
+  'CHK-SE-04': 'system_vs_default',
+  'CHK-SE-05': 'system_vs_default',
+  'CHK-SE-06': 'system',
+  'CHK-SE-07': 'system',
+  'CHK-SE-08': 'system',
+  'CHK-SE-09': 'system',
+  'CHK-SE-10': 'system_vs_default',
+  'CHK-HUB-01': 'inventory',
+  'CHK-HUB-02': 'system',
+  'CHK-HUB-03': 'system',
+  'CHK-HUB-04': 'system',
+  'CHK-HUB-05': 'system',
+  'CHK-HUB-06': 'system',
+  'CHK-HUB-07': 'system',
+  'CHK-HUB-08': 'system',
+  'CHK-HUB-09': 'system',
+  'CHK-HUB-10': 'system',
+  'CHK-HUB-11': 'system',
+  'CHK-HUB-12': 'system',
+  'CHK-HUB-13': 'system',
+  'CHK-HUB-14': 'system',
+  'CHK-HUB-15': 'system',
+  'CHK-HUB-16': 'system',
+  'CHK-HUB-17': 'inventory',
+  'CHK-HUB-18': 'system',
+  'CHK-HUB-19': 'system',
+  'CHK-DB-01': 'system',
+  'CHK-DB-02': 'system_vs_default',
+  'CHK-DB-03': 'system',
+  'CHK-DB-04': 'system',
+  'CHK-DB-05': 'system',
+  'CHK-DB-06': 'system',
+  'CHK-DB-07': 'system',
+  'CHK-DB-08': 'system',
+  'CHK-DB-09': 'system',
+  'CHK-DB-10': 'system_vs_default',
+  'CHK-DB-11': 'system',
+  'CHK-DB-12': 'system',
+  'CHK-DB-13': 'system',
+  'CHK-DB-14': 'system',
+  'CHK-DB-15': 'system',
+  'CHK-DB-16': 'system',
+  'CHK-DB-17': 'system',
+  'CHK-DB-18': 'system',
+  'CHK-DB-19': 'system',
+  'CHK-DB-20': 'system',
+  'CHK-DB-21': 'system',
+  'CHK-DB-22': 'system',
+  'CHK-DB-23': 'inventory',
+  'CHK-DB-24': 'system_vs_default',
+  'CHK-DB-25': 'system_vs_default',
+  'CHK-DB-26': 'system',
+  'CHK-DB-27': 'system',
+  'CHK-DB-28': 'system',
+  'CHK-DB-29': 'system',
+  'CHK-DB-30': 'system',
+  'CHK-DB-31': 'inventory'
+} %}
+{# --- evidence key mapping (strip CHK- prefix, lowercase, drop leading zeros) --- #}
+{% macro ev_key(chk_id) -%}
+chk_{{ chk_id.split('-')[1] | lower }}_{{ chk_id.split('-')[2] | int }}
+{%- endmacro %}
+{# --- status macros --- #}
+{% macro os_status(host) %}{% set os = hostvars[host]['env_facts_os'] | default({}) %}{% set ver = os.chk_os_01_rhel_version | default('') %}{% set parts = ver.split('.') if ver else [] %}{% set major = parts[0] | default('0') | int %}{% set minor = parts[1] | default('0') | int %}{% if ver == '' %}UNKNOWN{% elif major > (baseline_rhel_min_major | int) %}PASS{% elif major == (baseline_rhel_min_major | int) and minor >= (baseline_rhel_min_minor | int) %}PASS{% else %}FAIL{% endif %}{% endmacro %}
+{% macro se_mode_status(mode) %}{% if mode | lower == baseline_selinux_required %}PASS{% elif mode | lower == 'permissive' %}WARN{% elif mode | length > 0 %}FAIL{% else %}UNKNOWN{% endif %}{% endmacro %}
+{# --- check metadata --- #}
+{% set os_checks_meta = [
+  {'id': 'CHK-OS-01', 'desc': 'RHEL version >= ' ~ baseline_rhel_min_major ~ '.' ~ baseline_rhel_min_minor ~ ' on AAP component nodes', 'key': 'chk_os_01_rhel_version', 'key2': 'chk_os_01_rhel_release'},
+  {'id': 'CHK-OS-02', 'desc': 'Kernel version', 'key': 'chk_os_02_kernel'},
+  {'id': 'CHK-OS-03', 'desc': 'CPU architecture (x86_64/aarch64/s390x/ppc64le)', 'key': 'chk_os_03_architecture'},
+  {'id': 'CHK-OS-04', 'desc': 'CPU cores >= ' ~ min_cpu_cores, 'key': 'chk_os_04_cpu_cores'},
+  {'id': 'CHK-OS-05', 'desc': 'RAM >= ' ~ min_ram_gb ~ ' GB', 'key': 'chk_os_05_ram_total_gb'},
+  {'id': 'CHK-OS-06', 'desc': 'Disk >= ' ~ min_disk_gb ~ ' GB', 'key': 'chk_os_06_disk_info'},
+  {'id': 'CHK-OS-07', 'desc': 'XFS ftype=1 for overlay2 support', 'key': 'chk_os_07_xfs_ftype'},
+  {'id': 'CHK-OS-08', 'desc': 'RHSM registration', 'key': 'chk_os_08_rhsm'},
+  {'id': 'CHK-OS-09', 'desc': 'Required repos: baseos + appstream', 'key': 'chk_os_09_repos'},
+  {'id': 'CHK-OS-10', 'desc': 'FIPS mode (informational)', 'key': 'chk_os_10_fips'},
+  {'id': 'CHK-OS-11', 'desc': 'Locale is UTF-8', 'key': 'chk_os_11_locale'},
+  {'id': 'CHK-OS-12', 'desc': 'Key RPM versions', 'key': 'chk_os_12_rpm_versions'},
+  {'id': 'CHK-OS-13', 'desc': 'Disk IOPS >= ' ~ min_disk_iops, 'key': 'chk_os_13_iops_value', 'key2': 'chk_os_13_iops_status'}
+] %}
+{% set se_checks_meta = [
+  {'id': 'CHK-SE-01', 'desc': 'SELinux runtime mode = enforcing', 'key': 'chk_se_01_runtime_mode'},
+  {'id': 'CHK-SE-02', 'desc': 'SELinux persistent config = enforcing', 'key': 'chk_se_02_config_mode'},
+  {'id': 'CHK-SE-03', 'desc': 'container-selinux installed', 'key': 'chk_se_03_container_selinux'},
+  {'id': 'CHK-SE-04', 'desc': 'container_manage_cgroup boolean on', 'key': 'chk_se_04_container_manage_cgroup'},
+  {'id': 'CHK-SE-05', 'desc': 'container_connect_any boolean on (external DB/Redis)', 'key': 'chk_se_05_container_connect_any'},
+  {'id': 'CHK-SE-06', 'desc': 'File contexts on AAP paths', 'key': 'chk_se_06_07_08_file_contexts'},
+  {'id': 'CHK-SE-07', 'desc': 'File contexts on container paths', 'key': 'chk_se_06_07_08_file_contexts'},
+  {'id': 'CHK-SE-08', 'desc': 'File contexts on shared storage', 'key': 'chk_se_06_07_08_file_contexts'},
+  {'id': 'CHK-SE-09', 'desc': 'AVC denial count today', 'key': 'chk_se_09_denial_count'},
+  {'id': 'CHK-SE-10', 'desc': 'SELinux policy type = targeted', 'key': 'chk_se_10_policy_type'}
+] %}
+{
+  "env_name": "{{ env_name }}",
+  "timestamp": "{{ ansible_date_time.iso8601 | default('unknown') }}",
+  "baseline": {
+    "rhel_min": "{{ baseline_rhel_min_major }}.{{ baseline_rhel_min_minor }}",
+    "pg_versions": {{ baseline_pg_versions_pass | default(['15','16','17']) | to_json }},
+    "min_cpu": {{ min_cpu_cores }},
+    "min_ram_gb": {{ min_ram_gb }},
+    "min_disk_gb": {{ min_disk_gb }},
+    "min_iops": {{ min_disk_iops }},
+    "selinux": "{{ baseline_selinux_required }}",
+    "max_connections_min": {{ baseline_max_connections_min | default(200) }}
+  },
+  "checks": [
+{% for chk in os_checks_meta %}
+{% set nodes_data = {} %}
+{% set ev_parts = [] %}
+{% for host in aap_hosts %}
+{% set os = hostvars[host]['env_facts_os'] | default({}) %}
+{% set val = os.get(chk.key, '') %}
+{% if chk.id == 'CHK-OS-01' %}
+{% set st = os_status(host) | trim %}
+{% elif chk.id == 'CHK-OS-04' %}
+{% set v = val | int %}{% set st = 'PASS' if v >= (min_cpu_cores | int) else ('FAIL' if v > 0 else 'UNKNOWN') %}
+{% elif chk.id == 'CHK-OS-05' %}
+{% set v = val | float %}{% set st = 'PASS' if v >= (min_ram_gb | int) else ('FAIL' if v > 0 else 'UNKNOWN') %}
+{% elif chk.id == 'CHK-OS-08' %}
+{% set st = 'PASS' if 'registered' in (val | string | lower) else ('FAIL' if val else 'UNKNOWN') %}
+{% elif chk.id == 'CHK-OS-09' %}
+{% set has_b = val | select('search', 'baseos') | list | length > 0 if val is iterable and val is not string else false %}
+{% set has_a = val | select('search', 'appstream') | list | length > 0 if val is iterable and val is not string else false %}
+{% set st = 'PASS' if (has_b and has_a) else ('FAIL' if val else 'UNKNOWN') %}
+{% elif chk.id == 'CHK-OS-13' %}
+{% set iops_st = os.get('chk_os_13_iops_status', '') %}
+{% set st = 'PASS' if (iops_st == 'measured' and (val | int) >= (min_disk_iops | int)) else ('FAIL' if (iops_st == 'measured') else 'UNKNOWN') %}
+{% else %}
+{% set st = 'PASS' if val else 'UNKNOWN' %}
+{% endif %}
+{% set _ = nodes_data.update({host: {'value': val | string | truncate(100, True, '..'), 'status': st}}) %}
+{% set host_ev = os.get('_evidence', {}).get(ev_key(chk.id), '') %}
+{% if host_ev %}{% set _ = ev_parts.append(host ~ ': ' ~ (host_ev | string | truncate(150, True, '..'))) %}{% endif %}
+{% endfor %}
+{% set worst = 'PASS' %}
+{% for h, d in nodes_data.items() %}{% if d.status == 'FAIL' %}{% set worst = 'FAIL' %}{% elif d.status == 'UNKNOWN' and worst != 'FAIL' %}{% set worst = 'UNKNOWN' %}{% elif d.status == 'WARN' and worst not in ['FAIL', 'UNKNOWN'] %}{% set worst = 'WARN' %}{% endif %}{% endfor %}
+    {
+      "check_id": "{{ chk.id }}",
+      "description": "{{ chk.desc }}",
+      "status": "{{ worst }}",
+      "nodes": {{ nodes_data | to_json }},
+      "evidence": {{ (ev_parts | first | default('')) | to_json }},
+      "source": "{{ source_map.get(chk.id, 'system') }}"
+    }{{ ',' if not loop.last or se_checks_meta | length > 0 or hub_hosts | length > 0 or (check_external_db | default(true) | bool) }}
+{% endfor %}
+{% for chk in se_checks_meta %}
+{% set nodes_data = {} %}
+{% set ev_parts = [] %}
+{% for host in aap_hosts %}
+{% set se = hostvars[host]['env_facts_selinux'] | default({}) %}
+{% set val = se.get(chk.key, '') %}
+{% if chk.id == 'CHK-SE-01' %}
+{% set st = se_mode_status(val | string) | trim %}
+{% elif chk.id == 'CHK-SE-02' %}
+{% set st = 'PASS' if val | lower == 'enforcing' else ('WARN' if val else 'UNKNOWN') %}
+{% elif chk.id in ['CHK-SE-04', 'CHK-SE-05'] %}
+{% set st = 'PASS' if val | lower == 'on' else ('FAIL' if val else 'UNKNOWN') %}
+{% elif chk.id in ['CHK-SE-06', 'CHK-SE-07', 'CHK-SE-08'] %}
+{% set st = 'PASS' if val else 'UNKNOWN' %}
+{% elif chk.id == 'CHK-SE-09' %}
+{% set st = 'PASS' if (val | int) == 0 else 'WARN' %}
+{% elif chk.id == 'CHK-SE-10' %}
+{% set st = 'PASS' if val | lower == 'targeted' else ('WARN' if val else 'UNKNOWN') %}
+{% else %}
+{% set st = 'PASS' if val else 'UNKNOWN' %}
+{% endif %}
+{% set _ = nodes_data.update({host: {'value': val | string | truncate(100, True, '..'), 'status': st}}) %}
+{% set host_ev = se.get('_evidence', {}).get(ev_key(chk.id), '') %}
+{% if host_ev %}{% set _ = ev_parts.append(host ~ ': ' ~ (host_ev | string | truncate(150, True, '..'))) %}{% endif %}
+{% endfor %}
+{% set worst = 'PASS' %}
+{% for h, d in nodes_data.items() %}{% if d.status == 'FAIL' %}{% set worst = 'FAIL' %}{% elif d.status == 'UNKNOWN' and worst != 'FAIL' %}{% set worst = 'UNKNOWN' %}{% elif d.status == 'WARN' and worst not in ['FAIL', 'UNKNOWN'] %}{% set worst = 'WARN' %}{% endif %}{% endfor %}
+    {
+      "check_id": "{{ chk.id }}",
+      "description": "{{ chk.desc }}",
+      "status": "{{ worst }}",
+      "nodes": {{ nodes_data | to_json }},
+      "evidence": {{ (ev_parts | first | default('')) | to_json }},
+      "source": "{{ source_map.get(chk.id, 'system') }}"
+    }{{ ',' if not loop.last or hub_hosts | length > 0 or (check_external_db | default(true) | bool) }}
+{% endfor %}
+{% if hub_hosts | length > 0 %}
+{% set hub_checks_meta = [
+  {'id': 'CHK-HUB-01', 'desc': 'Hub node count (HA >= 2)', 'global': true, 'value': hub_hosts | length | string},
+  {'id': 'CHK-HUB-02', 'desc': 'Shared storage type', 'key': 'chk_hub_02_storage_type'},
+  {'id': 'CHK-HUB-03', 'desc': 'NFS mount present', 'key': 'chk_hub_03_nfs_status'},
+  {'id': 'CHK-HUB-04', 'desc': 'NFS mount options', 'key': 'chk_hub_04_nfs_options'},
+  {'id': 'CHK-HUB-05', 'desc': 'NFS server connectivity', 'key': 'chk_hub_05_nfs_connectivity'},
+  {'id': 'CHK-HUB-06', 'desc': 'Shared path consistency', 'key': 'chk_hub_06_shared_path'},
+  {'id': 'CHK-HUB-07', 'desc': 'NFS write test', 'key': 'chk_hub_07_write_test'},
+  {'id': 'CHK-HUB-08', 'desc': 'S3 configuration', 'key': 'chk_hub_08_s3_config'},
+  {'id': 'CHK-HUB-09', 'desc': 'Pulp storage permissions', 'key': 'chk_hub_09_permissions'},
+  {'id': 'CHK-HUB-10', 'desc': 'Pulp storage SELinux context', 'key': 'chk_hub_10_selinux_context'},
+  {'id': 'CHK-HUB-11', 'desc': 'Pulp storage free space', 'key': 'chk_hub_11_storage_free'},
+  {'id': 'CHK-HUB-12', 'desc': 'Redis connectivity from hub', 'key': 'chk_hub_12_redis_conn'},
+  {'id': 'CHK-HUB-13', 'desc': 'Redis type (local/external)', 'key': 'chk_hub_13_redis_type'},
+  {'id': 'CHK-HUB-14', 'desc': 'Hub-to-Hub TCP 8444', 'key': 'chk_hub_14_hub2hub_8444'},
+  {'id': 'CHK-HUB-15', 'desc': 'TLS cert SAN coverage', 'key': 'chk_hub_15_tls_san'},
+  {'id': 'CHK-HUB-16', 'desc': 'TLS cert fingerprint consistency', 'key': 'chk_hub_16_cert_fingerprint'},
+  {'id': 'CHK-HUB-17', 'desc': 'GPG signing configuration', 'key': 'chk_hub_17_gpg_signing'},
+  {'id': 'CHK-HUB-18', 'desc': 'Pulp status API', 'key': 'chk_hub_18_pulp_api_status'},
+  {'id': 'CHK-HUB-19', 'desc': 'Load balancer health', 'key': 'chk_hub_19_lb_health'}
+] %}
+{% for chk in hub_checks_meta %}
+{% set nodes_data = {} %}
+{% set ev_parts = [] %}
+{% if chk.get('global', false) %}
+{% set st = 'PASS' if (hub_hosts | length) >= 2 else 'WARN' %}
+{% set _ = nodes_data.update({'_global': {'value': chk.value, 'status': st}}) %}
+{% set _ = ev_parts.append('inventory group automationhub has ' ~ hub_hosts | length ~ ' host(s)') %}
+{% else %}
+{% for host in hub_hosts %}
+{% set ha = hostvars[host]['env_facts_hub_ha'] | default({}) %}
+{% set val = ha.get(chk.key, '') | string %}
+{% if chk.id == 'CHK-HUB-07' %}
+{% set st = 'PASS' if val == 'pass' else ('FAIL' if val and val not in ['skipped', 'no_shared_path'] else 'UNKNOWN') %}
+{% elif chk.id == 'CHK-HUB-18' %}
+{% set st = 'PASS' if val == '200' else ('WARN' if val and val != '000' else 'UNKNOWN') %}
+{% else %}
+{% set st = 'PASS' if val and val not in ['n/a', 'skipped', 'not_configured', 'not_found', 'no_nfs', 'unknown', 'no_peers', '000', ''] else 'UNKNOWN' %}
+{% endif %}
+{% set _ = nodes_data.update({host: {'value': val | truncate(100, True, '..'), 'status': st}}) %}
+{% set host_ev = ha.get('_evidence', {}).get(ev_key(chk.id), '') %}
+{% if host_ev %}{% set _ = ev_parts.append(host ~ ': ' ~ (host_ev | string | truncate(150, True, '..'))) %}{% endif %}
+{% endfor %}
+{% endif %}
+{% set worst = 'PASS' %}
+{% for h, d in nodes_data.items() %}{% if d.status == 'FAIL' %}{% set worst = 'FAIL' %}{% elif d.status == 'UNKNOWN' and worst != 'FAIL' %}{% set worst = 'UNKNOWN' %}{% elif d.status == 'WARN' and worst not in ['FAIL', 'UNKNOWN'] %}{% set worst = 'WARN' %}{% endif %}{% endfor %}
+    {
+      "check_id": "{{ chk.id }}",
+      "description": "{{ chk.desc }}",
+      "status": "{{ worst }}",
+      "nodes": {{ nodes_data | to_json }},
+      "evidence": {{ (ev_parts | first | default('')) | to_json }},
+      "source": "{{ source_map.get(chk.id, 'system') }}"
+    }{{ ',' if not loop.last or (check_external_db | default(true) | bool) }}
+{% endfor %}
+{% endif %}
+{% if (check_external_db | default(true) | bool) and rep_host != '' %}
+{% set db = hostvars[rep_host]['env_facts_ext_db'] | default({}) %}
+{% set db_ev = db.get('_evidence', {}) %}
+{% if db | length > 0 %}
+{% set db_checks_meta = [
+  {'id': 'CHK-DB-01', 'desc': 'Database type = external', 'key': 'chk_db_01_type', 'pass': 'external'},
+  {'id': 'CHK-DB-02', 'desc': 'PostgreSQL version in supported list', 'key': 'chk_db_02_pg_version'},
+  {'id': 'CHK-DB-03', 'desc': 'Database connectivity on port ' ~ db_port, 'key': 'chk_db_03_connectivity', 'pass': 'ok'},
+  {'id': 'CHK-DB-04', 'desc': 'Gateway database exists', 'key': 'chk_db_04_gateway_db'},
+  {'id': 'CHK-DB-05', 'desc': 'Controller database exists', 'key': 'chk_db_05_controller_db'},
+  {'id': 'CHK-DB-06', 'desc': 'Hub database exists', 'key': 'chk_db_06_hub_db'},
+  {'id': 'CHK-DB-07', 'desc': 'EDA database exists', 'key': 'chk_db_07_eda_db'},
+  {'id': 'CHK-DB-08', 'desc': 'hstore extension in hub DB', 'key': 'chk_db_08_hstore', 'pass': 'installed'},
+  {'id': 'CHK-DB-09', 'desc': 'pg_trgm extension', 'key': 'chk_db_09_pg_trgm'},
+  {'id': 'CHK-DB-10', 'desc': 'max_connections >= ' ~ baseline_max_connections_min | default(200), 'key': 'chk_db_10_max_connections'},
+  {'id': 'CHK-DB-11', 'desc': 'shared_buffers', 'key': 'chk_db_11_shared_buffers'},
+  {'id': 'CHK-DB-12', 'desc': 'effective_cache_size', 'key': 'chk_db_12_effective_cache_size'},
+  {'id': 'CHK-DB-13', 'desc': 'work_mem', 'key': 'chk_db_13_work_mem'},
+  {'id': 'CHK-DB-14', 'desc': 'Current active connections', 'key': 'chk_db_14_current_connections'},
+  {'id': 'CHK-DB-15', 'desc': 'SSL enabled', 'key': 'chk_db_15_ssl'},
+  {'id': 'CHK-DB-16', 'desc': 'Database sizes', 'key': 'chk_db_16_db_sizes'},
+  {'id': 'CHK-DB-17', 'desc': 'pg_hba.conf rules', 'key': 'chk_db_17_hba_rules'},
+  {'id': 'CHK-DB-18', 'desc': 'Replication peer count', 'key': 'chk_db_18_replication_count'},
+  {'id': 'CHK-DB-19', 'desc': 'WAL archiving', 'key': 'chk_db_19_wal_archive'},
+  {'id': 'CHK-DB-20', 'desc': 'Pending migrations', 'key': 'chk_db_20_migrations'},
+  {'id': 'CHK-DB-21', 'desc': 'DB user permissions', 'key': 'chk_db_21_user_perms'},
+  {'id': 'CHK-DB-22', 'desc': 'ICU/locale provider support', 'key': 'chk_db_22_icu'},
+  {'id': 'CHK-DB-23', 'desc': '[database] group absent from installer inventory', 'key': 'chk_db_23_database_group', 'pass': 'absent'},
+  {'id': 'CHK-DB-24', 'desc': 'Password encryption = scram-sha-256', 'key': 'chk_db_24_password_encryption', 'pass': 'scram-sha-256'},
+  {'id': 'CHK-DB-25', 'desc': 'max_connections vs 1024 installer default', 'key': 'chk_db_25_maxconn_vs_default'},
+  {'id': 'CHK-DB-26', 'desc': 'External backup process for PG16/17', 'key': 'chk_db_26_backup_process'},
+  {'id': 'CHK-DB-27', 'desc': 'DB host OS (informational)', 'key': 'chk_db_27_db_host_os'},
+  {'id': 'CHK-DB-28', 'desc': 'PostgreSQL packaging origin', 'key': 'chk_db_28_pg_origin'},
+  {'id': 'CHK-DB-29', 'desc': 'hstore extension available on DB host', 'key': 'chk_db_29_hstore_available', 'pass': 'available'},
+  {'id': 'CHK-DB-30', 'desc': 'hstore extension installed in hub DB', 'key': 'chk_db_30_hstore_installed', 'pass': 'installed'},
+  {'id': 'CHK-DB-31', 'desc': 'Hub DB name resolved from installer inventory', 'key': 'chk_db_31_hub_db_name'}
+] %}
+{% for chk in db_checks_meta %}
+{% set val = db.get(chk.key, '') %}
+{% if chk.get('pass', '') %}
+{% set st = 'PASS' if (chk.pass in (val | string | lower)) else ('FAIL' if val else 'UNKNOWN') %}
+{% elif chk.id == 'CHK-DB-02' %}
+{% set pgmaj = (val | string).split('.')[0] | default('0') %}
+{% set st = 'PASS' if pgmaj in (baseline_pg_versions_pass | default(['15','16','17'])) else ('FAIL' if val else 'UNKNOWN') %}
+{% elif chk.id == 'CHK-DB-10' %}
+{% set st = 'PASS' if (val | int) >= (baseline_max_connections_min | default(200) | int) else ('WARN' if val else 'UNKNOWN') %}
+{% elif chk.id == 'CHK-DB-26' %}
+{% set st = 'FAIL' if 'none' in (val | string) else ('PASS' if val else 'UNKNOWN') %}
+{% elif chk.id == 'CHK-DB-27' %}
+{% set st = 'PASS' if val else 'UNKNOWN' %}
+{% else %}
+{% set st = 'PASS' if val and (val | string) not in ['unknown', '', 'N/A'] else 'UNKNOWN' %}
+{% endif %}
+{% set chk_ev = db_ev.get(ev_key(chk.id), '') | string | truncate(200, True, '..') %}
+    {
+      "check_id": "{{ chk.id }}",
+      "description": "{{ chk.desc }}",
+      "status": "{{ st }}",
+      "nodes": {"_db": {"value": {{ val | to_json }}, "status": "{{ st }}"}},
+      "evidence": {{ chk_ev | to_json }},
+      "source": "{{ source_map.get(chk.id, 'system') }}"
+    }{{ ',' if not loop.last }}
+{% endfor %}
+{% endif %}
+{% endif %}
+  ],
+  "summary": {
+    "total_checks": 73,
+    "node_count": {{ all_hosts | length }},
+    "groups": {
+      "automationgateway": {{ groups.get('automationgateway', []) | length }},
+      "automationcontroller": {{ groups.get('automationcontroller', []) | length }},
+      "automationhub": {{ hub_hosts | length }},
+      "automationeda": {{ groups.get('automationeda', []) | length }},
+      "execution_nodes": {{ groups.get('execution_nodes', []) | length }},
+      "redis": {{ groups.get('redis', []) | length }},
+      "database": {{ db_hosts | length }}
+    }
+  }
+}

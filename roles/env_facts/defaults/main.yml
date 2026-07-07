@@ -1,0 +1,95 @@
+---
+# roles/env_facts/defaults/main.yml
+# All values are overridable via inventory, group_vars, or extra-vars.
+
+# --- External database ---
+check_external_db: true
+db_port: 25011
+db_user: "{{ vault_db_user | default('postgres') }}"
+db_password: "{{ vault_db_password | default('') }}"
+
+# db_host is resolved from the [database] inventory group.
+db_host: ""
+
+# Hub DB name — resolved at runtime from installer inventory (CHK-DB-31).
+# Set to empty so the role queries ~/aap/inventory for hub_pg_database.
+# Fallback order: this variable → installer inventory → 'pulp' (Appendix B default).
+hub_pg_database: ""
+
+# Installer inventory path (used by CHK-DB-31 to resolve DB names)
+aap_installer_inventory: "{{ ansible_env.HOME | default('/home/aap') }}/aap/inventory"
+
+# --- Uniform hardware minimums (Red Hat Table 2, corrected per addendum) ---
+min_cpu_cores: 4
+min_ram_gb: 16
+min_disk_gb: 60
+min_disk_iops: 3000
+
+# Growth topology + hub_seed_collections + bundled → 32 GB RAM
+hub_seed_collections: false
+bundled_install: false
+
+# --- Red Hat baseline thresholds (for PASS/WARN/FAIL evaluation) ---
+baseline_rhel_min_major: 9
+baseline_rhel_min_minor: 4
+baseline_pg_versions_pass:
+  - '15'
+  - '16'
+  - '17'
+baseline_selinux_required: enforcing
+baseline_max_connections_min: 200
+
+# --- Hub HA ---
+check_hub_ha: true
+
+# NFS shared storage path (if configured)
+hub_shared_data_path: ""
+
+# --- AAP install user ---
+aap_install_user: "{{ ansible_user | default('aap') }}"
+
+# --- SELinux ---
+selinux_booleans:
+  - container_manage_cgroup
+  - container_connect_any
+
+selinux_check_paths:
+  - "{{ ansible_env.HOME | default('/home/aap') }}/aap"
+  - "{{ ansible_env.HOME | default('/home/aap') }}/.local/share/containers"
+
+# --- Key RPMs to check versions ---
+key_rpms:
+  - podman
+  - container-selinux
+  - ansible-core
+
+# --- Required RHEL repos (containerized install) ---
+# Per addendum: only baseos + appstream are REQUIRED.
+# AAP RPM repo is INFO/optional for containerized installs.
+required_repos:
+  - baseos
+  - appstream
+
+optional_repos:
+  - ansible-automation-platform
+
+# --- CDN endpoints ---
+cdn_endpoints:
+  - registry.redhat.io
+  - sso.redhat.com
+  - cdn.redhat.com
+
+# --- Supportability statement (included in report header) ---
+supportability_statement: |
+  The external database is a customer-provided database per Red Hat's Database
+  Scope of Coverage (access.redhat.com/articles/4010491). AAP 2.6 imposes NO
+  operating system requirement on an external DB host. The RHEL 9.4+/RHEL 10+
+  requirement applies ONLY to hosts running AAP components. Therefore RHEL 8.10
+  as the DB host OS is permitted. HOWEVER:
+  1. Support is commercially reasonable only. Red Hat may request reproduction on
+     the shipped (installer-managed PostgreSQL 15) database.
+  2. RHEL 8.10 + PG17 is not a Red Hat-tested topology. PGDG packages are
+     supported by that vendor, not Red Hat.
+  3. PG 16/17 external databases MUST rely on external backup and restore —
+     AAP's built-in backup/restore depends on PostgreSQL 15 utilities.
+  4. RHEL 8.10 maintenance support ends May 2029. Plan RHEL 9/10 migration.

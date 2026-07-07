@@ -1,0 +1,43 @@
+# AAP 2.6 Containerized — DEV Environment Inventory
+#
+# Copy to inventory/dev.ini and edit hostnames.
+# Usage:
+#   ansible-playbook -i inventory/dev.ini aap26-env-audit.yml \
+#     -e "env_name=dev" --ask-vault-pass
+
+[automationgateway]
+dev-gw01.example.com
+dev-gw02.example.com
+dev-gw03.example.com
+dev-gw04.example.com
+
+[automationcontroller]
+# dev-ctrl01.example.com
+# dev-ctrl02.example.com
+
+[automationhub]
+dev-hub01.example.com
+dev-hub02.example.com
+
+[automationeda]
+# dev-eda01.example.com
+
+[execution_nodes]
+# dev-exec01.example.com
+
+[redis]
+dev-redis01.example.com
+dev-redis02.example.com
+dev-redis03.example.com
+dev-redis04.example.com
+dev-redis05.example.com
+dev-redis06.example.com
+
+[database]
+dev-db01.example.com
+
+[all:vars]
+ansible_user=aap
+db_port=25011
+db_user={{ vault_db_user }}
+db_password={{ vault_db_password }}

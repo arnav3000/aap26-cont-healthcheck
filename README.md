@@ -234,6 +234,140 @@ This makes it safe to drop into cron, a systemd timer, or a monitoring wrapper:
 - **"no X container matched"** — container naming differs from the patterns;
   tighten the regex in `find_container` / `find_containers`.
 
+## Single-Environment Prerequisite Audit (Phase 1)
+
+An Ansible-based audit playbook that validates one environment at a time against
+Red Hat AAP 2.6 containerized prerequisites. Each run produces a per-check
+PASS/WARN/FAIL/UNKNOWN report. This does **not** modify the existing bash
+script — it is a separate workflow.
+
+### Phase 1 Scope — 73 Checks
+
+| Category | CHK IDs | Count |
+|---|---|---|
+| OS & Infrastructure | CHK-OS-01 .. CHK-OS-13 | 13 |
+| SELinux | CHK-SE-01 .. CHK-SE-10 | 10 |
+| Automation Hub HA | CHK-HUB-01 .. CHK-HUB-19 | 19 |
+| External Database | CHK-DB-01 .. CHK-DB-31 | 31 |
+
+All checks are read-only except CHK-HUB-07 (NFS write test: creates and
+removes one test file on shared storage).
+
+### Requirements
+
+- Ansible 2.14+ with access to the target environment
+- `ansible-vault` for DB credentials
+- `psql` client on the Ansible control node (for external DB checks)
+- `fio` on target nodes (optional, for IOPS measurement)
+- Python 3.6+ (for the optional offline diff script)
+
+### Setup
+
+1. **Inventory** — copy and customize the example for your environment:
+
+   ```bash
+   cp inventory/eng.ini.example inventory/eng.ini
+   # Edit: set hostnames for your environment
+   ```
+
+   Each environment gets its own inventory file with standard AAP groups:
+   `automationgateway`, `automationcontroller`, `automationhub`,
+   `automationeda`, `execution_nodes`, `redis`, `database`.
+
+2. **Vault credentials** — DB access uses ansible-vault:
+
+   ```bash
+   cp group_vars/all/vault_credentials.yml.example group_vars/all/vault_credentials.yml
+   vi group_vars/all/vault_credentials.yml
+   ansible-vault encrypt group_vars/all/vault_credentials.yml
+   ```
+
+   The vault file is in `.gitignore` — never commit unencrypted credentials.
+
+3. **Run the audit** against each environment:
+
+   ```bash
+   ansible-playbook -i inventory/eng.ini aap26-env-audit.yml \
+     -e "env_name=eng" --ask-vault-pass
+
+   ansible-playbook -i inventory/dev.ini aap26-env-audit.yml \
+     -e "env_name=dev" --ask-vault-pass
+   ```
+
+4. **View reports** — output is written to `reports/<env_name>/<timestamp>/`:
+
+   ```
+   reports/eng/20250115T103000/audit-report.txt    # Human-readable
+   reports/eng/20250115T103000/results.json         # Machine-readable
+   ```
+
+### Check Statuses
+
+| Status | Meaning |
+|---|---|
+| `PASS` | Meets or exceeds Red Hat prerequisite baseline |
+| `WARN` | Marginal or informational concern |
+| `FAIL` | Does not meet the requirement — must fix before installation |
+| `UNKNOWN` | Check could not run (with reason: missing tool, unreachable host) |
+
+### Extra Variables
+
+| Variable | Default | Description |
+|---|---|---|
+| `env_name` | (required) | Environment label for report directory and header |
+| `check_external_db` | `true` | Run CHK-DB-01..31 |
+| `check_hub_ha` | `true` | Run CHK-HUB-01..19 |
+| `db_port` | `25011` | PostgreSQL port |
+
+### Optional: Offline Environment Diff
+
+To compare two environments after running audits on each:
+
+```bash
+python3 aap26-env-diff.py \
+  reports/eng/20250115T103000/results.json \
+  reports/dev/20250115T110000/results.json \
+  -o reports/diff-eng-vs-dev.txt
+```
+
+This script reads two `results.json` files and produces a side-by-side diff
+report with prioritized differences (CRITICAL > HIGH > MEDIUM > LOW). It does
+**not** connect to any hosts. Exit code 0 = no diffs, 1 = diffs found.
+
+### Customer-Specific Defaults
+
+The role defaults (`roles/env_facts/defaults/main.yml`) are pre-configured for
+the customer topology:
+
+- RHEL 9.8 on AAP component nodes, RHEL 8.10 on DB servers
+- PostgreSQL 17 (PGDG) on custom port 25011
+- Uniform hardware minimums: 4 CPU / 16 GB RAM / 60 GB disk / 3000 IOPS
+- 4 gateway nodes (HA+LB), 2 hub nodes (HA, shared storage), 6 Redis nodes
+- Hub DB name resolved at runtime from the installer inventory
+
+### File Layout
+
+```
+aap26-env-audit.yml                       # Single-env audit playbook
+aap26-env-diff.py                         # Optional offline diff (no hosts)
+inventory/
+  eng.ini.example                         # ENG environment inventory template
+  dev.ini.example                         # DEV environment inventory template
+group_vars/all/vault_credentials.yml.example  # Vault credential template
+roles/env_facts/
+  defaults/main.yml                       # Customer-specific defaults & baselines
+  tasks/
+    main.yml                              # Role entry point
+    os_facts.yml                          # CHK-OS-01..13
+    selinux_facts.yml                     # CHK-SE-01..10
+    hub_ha_facts.yml                      # CHK-HUB-01..19
+    ext_db_facts.yml                      # CHK-DB-01..31
+templates/
+  audit-report.txt.j2                     # Human-readable report template
+  results.json.j2                         # Machine-readable JSON template
+reports/                                  # Generated reports (gitignored)
+```
+
 ## Customizing
 
 The script is plain bash with small, single-purpose functions. Common tweaks:

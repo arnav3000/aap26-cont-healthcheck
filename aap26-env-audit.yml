@@ -1,0 +1,84 @@
+---
+# aap26-env-audit.yml — AAP 2.6 Single-Environment Prerequisite Audit
+#
+# Runs all Phase 1 checks (73 checks: OS, SELinux, Hub HA, External DB)
+# against one environment and produces a per-check audit report.
+#
+# Usage:
+#   ansible-playbook -i inventory/eng.ini aap26-env-audit.yml \
+#     -e "env_name=eng" --ask-vault-pass
+#
+#   ansible-playbook -i inventory/dev.ini aap26-env-audit.yml \
+#     -e "env_name=dev" --ask-vault-pass
+#
+# Required:
+#   env_name  — environment label (used in report directory and header)
+#
+# Optional extra-vars:
+#   check_external_db=true   (default: true)
+#   check_hub_ha=true        (default: true)
+#   db_port=25011            (default: 25011)
+#
+# DB credentials MUST be in an ansible-vault encrypted file.
+# See group_vars/all/vault_credentials.yml.example for setup.
+
+- name: "Validate required variables"
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  tasks:
+    - name: "Verify env_name is defined"
+      ansible.builtin.assert:
+        that:
+          - env_name is defined
+          - env_name | length > 0
+        fail_msg: >
+          env_name must be defined.
+          Usage: -e "env_name=eng"
+
+- name: "Gather environment facts — {{ env_name | upper }}"
+  hosts: all
+  gather_facts: true
+  become: false
+  vars:
+    db_host: >-
+      {%- if groups['database'] is defined and groups['database'] | length > 0 -%}
+        {{ groups['database'][0] }}
+      {%- else -%}
+        {{ lookup('vars', 'db_host_override', default='') }}
+      {%- endif -%}
+  roles:
+    - env_facts
+
+- name: "Generate audit reports — {{ env_name | upper }}"
+  hosts: localhost
+  connection: local
+  gather_facts: true
+  vars:
+    report_timestamp: "{{ ansible_date_time.iso8601_basic_short }}"
+    report_dir: "{{ playbook_dir }}/reports/{{ env_name }}/{{ report_timestamp }}"
+  tasks:
+    - name: "Create report directory"
+      ansible.builtin.file:
+        path: "{{ report_dir }}"
+        state: directory
+        mode: '0755'
+
+    - name: "Generate audit report (text)"
+      ansible.builtin.template:
+        src: audit-report.txt.j2
+        dest: "{{ report_dir }}/audit-report.txt"
+        mode: '0644'
+
+    - name: "Generate results (JSON)"
+      ansible.builtin.template:
+        src: results.json.j2
+        dest: "{{ report_dir }}/results.json"
+        mode: '0644'
+
+    - name: "Report location"
+      ansible.builtin.debug:
+        msg: >-
+          Reports written to {{ report_dir }}/
+          — audit-report.txt (human-readable)
+          — results.json (machine-readable, use with aap26-env-diff.py)

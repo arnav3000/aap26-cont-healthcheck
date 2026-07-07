@@ -1,0 +1,18 @@
+---
+# roles/env_facts/tasks/main.yml
+# Phase 1: OS, SELinux, Hub HA, External Database
+# Phase 2 (future): network_facts.yml, container_facts.yml, etc.
+
+- name: "Phase 1 | Gather OS & Infrastructure facts (CHK-OS-01..13)"
+  ansible.builtin.include_tasks: os_facts.yml
+
+- name: "Phase 1 | Gather SELinux facts (CHK-SE-01..10)"
+  ansible.builtin.include_tasks: selinux_facts.yml
+
+- name: "Phase 1 | Gather Hub HA facts (CHK-HUB-01..19)"
+  ansible.builtin.include_tasks: hub_ha_facts.yml
+  when: check_hub_ha | bool
+
+- name: "Phase 1 | Gather External Database facts (CHK-DB-01..31)"
+  ansible.builtin.include_tasks: ext_db_facts.yml
+  when: check_external_db | bool
